@@ -10,7 +10,7 @@ if not compiler:
     raise SystemExit("A host C++17 compiler (g++ or clang++) is required, or set CXX.")
 
 source = (project / "src/epaper_partial_13.cpp").read_text(encoding="utf-8")
-source = source.replace('#include "epaper_partial_13.h"', "")
+source = source.replace('#include <SerialFlash.h>', "")
 source = source.replace('#include "epaper_display.h"', "")
 harness = (project / "tests/partial_overlay_host.cpp").read_text(encoding="utf-8")
 build_directory = project / ".pio/partial-overlay-host"
@@ -28,7 +28,7 @@ function_start = main_source.index("static void loadRenderJournal()")
 function_end = main_source.index("static int showImageError(", function_start)
 progress_start = main_source.index("constexpr int QUARTER_PROGRESS_ADDRESS")
 progress_end = main_source.index("int StartCounter", progress_start)
-storage_source = main_source[progress_start:progress_end]
+storage_source = '#include "epaper_partial_13.h"\n' + main_source[progress_start:progress_end]
 download_start = main_source.index("int processHttpDownload() {")
 download_end = main_source.index("void initFirstBoot(", download_start)
 for name, functions in (("presentation_recovery", main_source[function_start:function_end]),

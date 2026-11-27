@@ -93,6 +93,9 @@ static void appendSerialDiagnostics(JsonDocument &reply) {
    firmware["version"] = SOFTWARE_VERSION;
 #ifdef PANEL_TRUST_CONFIG
    firmware["managedOrigin"] = panelOrigin();
+#ifdef PANEL_MANAGEMENT_CERT_SHA256
+   firmware["managedClockRequired"] = false;
+#endif
    const auto now = time(nullptr);
    firmware["clockTrusted"] = hasWorkshopClock(workshopTimeAnchor, now);
    if (hasWorkshopClock(workshopTimeAnchor, now)) firmware["utcEpoch"] = int64_t(now);
@@ -183,8 +186,8 @@ static void appendSerialDiagnostics(JsonDocument &reply) {
    panel["settingsValidator"] = settings.settingsLastModified;
    JsonObject render = reply["render"].to<JsonObject>();
 #ifdef EPD_TYPE_13INCH
-   render["quartersCompleted"] = quartersPending() ? EEPROM.read(QUARTER_PROGRESS_ADDRESS) - QUARTER_START :
-                                 (quarterCleanupDue() ? 4 : 0);
+   render["quartersCompleted"] = quartersPending() ? nextBatteryImageStep() :
+                                 (quarterCleanupDue() ? BATTERY_IMAGE_STEPS : 0);
    render["quartersPending"] = quartersPending();
    render["usbCleanupDue"] = quarterCleanupDue();
 #endif

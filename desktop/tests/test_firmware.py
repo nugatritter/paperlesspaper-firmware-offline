@@ -86,6 +86,7 @@ class ProjectTests(unittest.TestCase):
             source = ("[platformio]\ndefault_envs = epd7\n"
                       "[env]\nboard = esp32-c6-devkitm-1\nframework = arduino\nboard_build.partitions = part.csv\n"
                       "[env:epd13]\nbuild_flags = -DEPD_TYPE_13INCH\n"
+                      "[env:epd13-managed]\nextends = env:epd13\n"
                       "[env:epd7]\nbuild_flags = -DEPD_TYPE_7INCH\n")
             path = project / "platformio.ini"
             original_directory = Path.cwd()
@@ -108,7 +109,7 @@ class WorkflowTests(unittest.TestCase):
         self.stack = ExitStack()
         self.addCleanup(self.stack.close)
         self.project = Path(self.stack.enter_context(tempfile.TemporaryDirectory(prefix="panel ü ")))
-        self.build = self.project / ".pio/build/epd13"
+        self.build = self.project / ".pio/build/epd13-managed"
         self.build.mkdir(parents=True)
         (self.build / "firmware.bin").write_bytes(make_image())
         (self.build / "bootloader.bin").write_bytes(make_image(False))
@@ -160,7 +161,7 @@ class WorkflowTests(unittest.TestCase):
                 workflow.execute(self.arguments, self.project, self.report)
         self.assertEqual(result.exception.exit_code, 3)
         self.assertEqual(tool.call_args.args[0], "platformio")
-        self.assertEqual(tool.call_args.args[1][-2:], ["--environment", "epd13"])
+        self.assertEqual(tool.call_args.args[1][-2:], ["--environment", "epd13-managed"])
         self.ports.assert_not_called()
 
     def test_flash_uses_snapshot_even_if_original_changes_and_requires_four_hashes(self):

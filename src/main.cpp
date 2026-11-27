@@ -251,13 +251,23 @@ static uint32_t activeProfileRevision = 0;
 // The staged slot, validator, orientation and next window are committed together.
 constexpr int QUARTER_PROGRESS_ADDRESS = 1460;
 constexpr int QUARTER_ROTATION_ADDRESS = 1461;
-constexpr uint8_t QUARTER_START = 0xA0;
+constexpr uint8_t QUARTER_START = 0xB8;
 constexpr uint8_t QUARTER_CLEANUP_DUE = 0xB1;
 static_assert(1452 + sizeof(uint32_t) <= QUARTER_PROGRESS_ADDRESS && QUARTER_ROTATION_ADDRESS < 1500);
+#ifdef EPD_TYPE_13INCH
+static int nextBatteryImageStep() {
+   const uint8_t progress = EEPROM.read(QUARTER_PROGRESS_ADDRESS);
+   // Replay interrupted legacy renders from the first conditioned, edge-to-edge quarter.
+   // In particular, 0xAC had completed four inset windows but still lacked the center strip.
+   if ((progress >= 0xA0 && progress <= 0xA4) || (progress >= 0xA8 && progress <= 0xAD)) return 0;
+   if (progress >= QUARTER_START && progress <= QUARTER_START + BATTERY_IMAGE_STEPS)
+      return progress - QUARTER_START;
+   return -1;
+}
+#endif
 static bool quartersPending() {
 #ifdef EPD_TYPE_13INCH
-   const uint8_t progress = EEPROM.read(QUARTER_PROGRESS_ADDRESS);
-   return progress >= QUARTER_START && progress <= QUARTER_START + 4 && newImageNeedsRender();
+   return newImageNeedsRender() && nextBatteryImageStep() >= 0;
 #else
    return false;
 #endif
@@ -3750,16 +3760,12 @@ static bool storedRasterOffset(SerialFlashFile &file, uint32_t &offset) {
    return offset <= file.size() && file.size() - offset >= IMG_WIDTH * IMG_HEIGHT / 2;
 }
 
-static bool renderStoredQuarter(unsigned quarter) {
+static bool renderStoredBatteryStep(int step) {
    prepareSpiBusForFlash();
    auto candidate = SerialFlash.open(activeImageSlotName());
-   auto previous = SerialFlash.open(imageSlotName(candidateImageSlot()));
-   uint32_t newOffset, oldOffset;
-   const bool ok = secondaryImageSlotAvailable && storedRasterOffset(candidate, newOffset) &&
-                   storedRasterOffset(previous, oldOffset) &&
-                   writeImageQuarter13(SPI, candidate, newOffset, previous, oldOffset,
-                                       EEPROM.read(QUARTER_ROTATION_ADDRESS) == 1, quarter);
-   if (previous) previous.close();
+   uint32_t offset;
+   const bool ok = secondaryImageSlotAvailable && storedRasterOffset(candidate, offset) &&
+                   writeBatteryImageStep13(SPI, candidate, offset, EEPROM.read(QUARTER_ROTATION_ADDRESS) == 1, step);
    if (candidate) candidate.close();
    return ok;
 }
@@ -3918,19 +3924,24 @@ static void runQuarterTrial() {
    EEPROM.put(QUARTER_TRIAL_ADDRESS, trial);
    bool ok = saveRenderJournal();
    uint16_t totalMinimum = renderJournal.batteryBeforeMv;
-   for (unsigned quarter = 0; ok && quarter < 4; ++quarter) {
+   for (int step = BATTERY_CONDITIONING_STEP; ok && step < BATTERY_IMAGE_STEPS; ++step) {
       trial.usbSeen = trial.usbSeen || usbCheckConnect();
       const int before = readVDD(true);
       if (trial.usbSeen || before < BAT_OFF_VALUE) { ok = false; break; }
       tickerFailsave.once_ms(FAILSAVE_TIMER * 1000, timeoutFailsafe, 0);
       renderJournal.batteryMinimumMv = before;
       const uint32_t started = millis();
-      ok = writeImageQuarter13(SPI, candidate, newOffset, previous, oldOffset, displaySettings.rotationPicture > 0, quarter);
-      trial.elapsedMs[quarter] = millis() - started;
-      trial.minimumMv[quarter] = renderJournal.batteryMinimumMv;
-      totalMinimum = min(totalMinimum, trial.minimumMv[quarter]);
+      ok = writeBatteryImageStep13(SPI, candidate, newOffset, displaySettings.rotationPicture > 0, step);
+      const uint32_t duration = millis() - started;
+      if (step >= 0) {
+         trial.elapsedMs[step] = duration;
+         trial.minimumMv[step] = renderJournal.batteryMinimumMv;
+         if (ok) trial.completed++;
+      }
+      Serial.printf("[EPD] Trial step %d: %lu ms, minimum %u mV, success=%d\n", step,
+                    (unsigned long)duration, renderJournal.batteryMinimumMv, ok);
+      totalMinimum = min(totalMinimum, renderJournal.batteryMinimumMv);
       trial.usbSeen = trial.usbSeen || usbCheckConnect();
-      if (ok) trial.completed++;
       EEPROM.put(QUARTER_TRIAL_ADDRESS, trial);
       ok = saveRenderJournal() && ok && !trial.usbSeen;
    }
@@ -3944,24 +3955,35 @@ static void runQuarterTrial() {
 
 #ifdef EPD_TYPE_13INCH
 static int showQuarterImage() {
+   int step = nextBatteryImageStep();
+   if (step < 0) return -1;
    renderPending = true;
    desiredPresentation = DISPLAY_PICTURE;
    if (!beginImageRender(DISPLAY_PICTURE)) return -1;
-   unsigned quarter = EEPROM.read(QUARTER_PROGRESS_ADDRESS) - QUARTER_START;
-   int result = 0;
-   while (quarter < 4) {
+   const auto runStep = [](int index) {
       tickerFailsave.once_ms(FAILSAVE_TIMER * 1000, timeoutFailsafe, 0);
-      if ((!usbCheckConnect() && readVDD(true) < BAT_OFF_VALUE) || !renderStoredQuarter(quarter)) {
+      return (usbCheckConnect() || readVDD(true) >= BAT_OFF_VALUE) && renderStoredBatteryStep(index);
+   };
+   int result = 0;
+   // A retry starts cold too. A fully checkpointed render only needs the final journal commit.
+   if (step < BATTERY_IMAGE_STEPS) {
+      if (runStep(BATTERY_CONDITIONING_STEP)) Serial.println("[EPD] Battery conditioning complete.");
+      else result = -1;
+   }
+   while (result == 0 && step < BATTERY_IMAGE_STEPS) {
+      if (!runStep(step)) {
          result = -1;
          break;
       }
-      EEPROM.write(QUARTER_PROGRESS_ADDRESS, QUARTER_START + quarter + 1);
+      const uint8_t previousProgress = EEPROM.read(QUARTER_PROGRESS_ADDRESS);
+      EEPROM.write(QUARTER_PROGRESS_ADDRESS, QUARTER_START + step + 1);
       if (!EEPROM.commit()) {
-         EEPROM.write(QUARTER_PROGRESS_ADDRESS, QUARTER_START + quarter);
+         EEPROM.write(QUARTER_PROGRESS_ADDRESS, previousProgress);
          result = -1;
          break;
       }
-      Serial.printf("[EPD] Battery image window %u/4 complete.\n", ++quarter);
+      Serial.printf("[EPD] Battery image window %d/%d complete.\n", step + 1, BATTERY_IMAGE_STEPS);
+      ++step;
    }
    result = finishImageRender(result, true);
    if (result == 0) {

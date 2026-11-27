@@ -20,7 +20,10 @@ constexpr int SPI_MODE0 = 0;
 constexpr int DISPLAY_SPI_SPEED = 20000000;
 int chipLevel[21];
 uint32_t elapsedMs;
-uint32_t busyUntil;
+uint32_t busyFrom, busyUntil;
+uint32_t assertionDelay;
+bool ignoreRefresh;
+int initializations;
 bool panelTouched;
 bool hangRefresh;
 bool refreshStarted;
@@ -33,7 +36,7 @@ struct Command {
 };
 std::vector<Command> commands;
 void digitalWrite(int pin, int value) { chipLevel[pin] = value; }
-int digitalRead(int) { return ((hangRefresh && refreshStarted) || elapsedMs < busyUntil) ? LOW : HIGH; }
+int digitalRead(int) { return ((hangRefresh && refreshStarted) || (elapsedMs >= busyFrom && elapsedMs < busyUntil)) ? LOW : HIGH; }
 void delay(uint32_t ms) { elapsedMs += ms; }
 uint32_t millis() { return elapsedMs; }
 void noteRenderStage(RenderStage) {}
@@ -48,7 +51,8 @@ struct SerialMock {
    }
 } Serial;
 struct SPISettings { SPISettings(int, int, int) {} };
-struct SPIClass {
+class SPIClass {
+public:
    void beginTransaction(SPISettings) { commands.push_back({false, false, {}}); panelTouched = true; }
    void transfer(uint8_t value) {
       auto &command = commands.back();
@@ -61,12 +65,14 @@ struct SPIClass {
       assert(chipLevel[CS_EPD_PIN] == HIGH && chipLevel[EPD_CS_S] == HIGH);
       if (commands.back().bytes.front() == 0x12) {
          refreshStarted = true;
-         busyUntil = elapsedMs + 40;
+         busyFrom = elapsedMs + assertionDelay;
+         busyUntil = ignoreRefresh ? busyFrom : busyFrom + 40;
       }
    }
 } spi;
 bool streamingStrips = false;
-struct SerialFlashFile {
+class SerialFlashFile {
+public:
    std::vector<uint8_t> data;
    uint32_t position = 0;
    bool shortRead = false;
@@ -81,7 +87,8 @@ struct SerialFlashFile {
       return count;
    }
 };
-struct GFXcanvas1 {
+class GFXcanvas1 {
+public:
    int canvasWidth, canvasHeight;
    std::vector<uint8_t> data;
    GFXcanvas1(int width, int height) : canvasWidth(width), canvasHeight(height), data(width * height) {}
@@ -101,7 +108,7 @@ struct ImageWrite { int x, y, width, height; std::vector<uint8_t> pixels; };
 struct DisplayMock {
    std::vector<ImageWrite> writes;
    void enableQuickRefresh(int, bool enabled) { assert(!enabled); panelTouched = true; }
-   void init(int) { panelTouched = true; }
+   void init(int) { panelTouched = true; ++initializations; }
    void writeImage(const uint8_t *pixels, int x, int y, int width, int height) {
       assert((x % 4) == 0 && width >= 16 && (width % 4) == 0 && (y % 2) == 0 && (height % 2) == 0);
       writes.push_back({x, y, width, height, {pixels, pixels + width * height / 2}});
@@ -128,7 +135,9 @@ uint8_t driverColor(uint8_t source) {
 }
 void reset() {
    std::fill(chipLevel, chipLevel + 21, HIGH);
-   elapsedMs = busyUntil = 0;
+   elapsedMs = busyFrom = busyUntil = assertionDelay = 0;
+   ignoreRefresh = false;
+   initializations = 0;
    panelTouched = hangRefresh = refreshStarted = false;
    powerOffCalls = 0;
    commands.clear();
@@ -266,32 +275,69 @@ int main() {
       cases++;
    }
    streamingStrips = true;
-   for (bool rotated : {false, true}) {
-      auto candidate = imageFixture(118);
-      SerialFlashFile previous;
-      previous.data.assign(960000, 0x66);
-      GFXcanvas1 empty(1, 1);
-      for (unsigned quarter = 0; quarter < 4; ++quarter) {
-         reset();
-         assert(writeImageQuarter13(spi, candidate, 118, previous, 0, rotated, quarter));
-         assert(display.writes.size() == 51);
-         for (int strip = 0; strip < 50; ++strip) {
-            auto &write = display.writes[strip];
-            assert(write.width == 600 && write.height == 16 && write.x == int(quarter % 2) * 600 &&
-                   write.y == int(quarter / 2) * 800 + strip * 16);
-            checkPixels(write, rotated, 0, empty, empty, false);
+   GFXcanvas1 empty(1, 1);
+   for (bool rotated : {false, true}) for (int offset : {0, 118}) {
+      auto candidate = imageFixture(offset);
+      reset();
+      assertionDelay = 25; // A high line 2 ms after DRF is not completion.
+      std::vector<uint8_t> quarterVisits(1200 * 1600, 0);
+      for (int step = BATTERY_CONDITIONING_STEP; step < BATTERY_IMAGE_STEPS; ++step) {
+         display.writes.clear();
+         commands.clear();
+         const auto start = elapsedMs;
+         assert(writeBatteryImageStep13(spi, candidate, offset, rotated, step));
+         assert(elapsedMs >= start + assertionDelay + 40 + 300);
+         assert(initializations == 1 && commands.size() == 7 && powerOffCalls == step + 2);
+         assert(commands[5].bytes == std::vector<uint8_t>({0x12, 1}) && commands[5].master && commands[5].slave);
+         int area = 0;
+         size_t index = 0;
+         for (int half = 0; half < 2; ++half) {
+            const auto &command = commands[2 * half + 1];
+            const auto &bytes = command.bytes;
+            assert(command.master == (half == 0) && command.slave == (half == 1));
+            assert(bytes.size() == 10 && bytes[0] == 0x83 && bytes[9] == 1);
+            const int left = ((bytes[1] << 8) | bytes[2]) / 2 + half * 600;
+            const int right = (((bytes[3] << 8) | bytes[4]) + 1) / 2 + half * 600;
+            const int top = ((bytes[5] << 8) | bytes[6]) * 2;
+            const int bottom = (((bytes[7] << 8) | bytes[8]) + 1) * 2;
+            const bool pictureWindow = step >= 0 && half == step % 2;
+            assert(top == (step >= 2 ? 800 : 0));
+            if (pictureWindow) {
+               assert(left == half * 600 && right == left + 600 && bottom == top + 800);
+            }
+            else {
+               assert(left == (half == 0 ? 584 : 600) && right == left + 16 && bottom == top + 2);
+            }
+            area += (right - left) * (bottom - top);
+            for (int y = top; y < bottom;) {
+               const auto &write = display.writes.at(index++);
+               assert(write.x == left && write.width == right - left && write.y == y);
+               assert(write.height <= 16 && y + write.height <= bottom);
+               checkPixels(write, rotated, 0, empty, empty, false);
+               if (pictureWindow) {
+                  for (int row = y; row < y + write.height; ++row)
+                     for (int x = left; x < right; ++x) ++quarterVisits[row * 1200 + x];
+               }
+               y += write.height;
+            }
          }
-         const auto &companion = display.writes.back();
-         assert(companion.width == 16 && companion.height == 2);
-         if (quarter % 2) checkPixels(companion, rotated, 0, empty, empty, false);
-         else assert(companion.pixels == std::vector<uint8_t>(16, 0x11));
-         assert(commands[5].bytes == std::vector<uint8_t>({0x12, 1}) && powerOffCalls == 1);
+         assert(index == display.writes.size());
+         assert(area == (step == BATTERY_CONDITIONING_STEP ? 64 : 600 * 800 + 16 * 2));
          cases++;
       }
+      assert(std::all_of(quarterVisits.begin(), quarterVisits.end(), [](uint8_t count) { return count == 1; }));
       reset();
-      assert(!writeImageQuarter13(spi, candidate, 118, previous, 0, rotated, 4) && commands.empty());
+      assert(!writeBatteryImageStep13(spi, candidate, offset, rotated, 4) && commands.empty());
       candidate.shortRead = true;
-      assert(!writeImageQuarter13(spi, candidate, 118, previous, 0, rotated, 0) && !refreshStarted);
+      assert(!writeBatteryImageStep13(spi, candidate, offset, rotated, 0) && !refreshStarted);
    }
-   std::printf("PASS: %d partial-window cases (overlays, four quarters, palette, rotation, padding, SPI order and failures).\n", cases);
+   for (bool stuckLow : {false, true}) {
+      reset();
+      hangRefresh = stuckLow;
+      ignoreRefresh = !stuckLow;
+      assert(!writeBatteryImageStep13(spi, image, 0, false, BATTERY_CONDITIONING_STEP));
+      assert(elapsedMs >= 60000 && powerOffCalls == 0);
+      cases++;
+   }
+   std::printf("PASS: %d partial-window cases (overlays, battery coverage, joins, palette, rotation, SPI and BUSY).\n", cases);
 }

@@ -16,7 +16,7 @@ import tempfile
 import time
 
 from .firmware_core import (
-    APP_CAPACITY, ENVIRONMENT, PROJECT_ROOT, UPLOAD_SPEEDS, WorkflowError,
+    APP_CAPACITY, BUILD_DIRECTORY, ENVIRONMENT, PROJECT_ROOT, UPLOAD_SPEEDS, WorkflowError,
     flash_arguments, prepare_images, stage_images, validate_partition_csv, validate_port_name,
 )
 
@@ -103,7 +103,7 @@ def run_tool(module: str, arguments: list[str], project: Path, report, *, probe:
 
 @contextmanager
 def project_lock(project: Path):
-    path = project / ".pio/build-epd13.lock"
+    path = project / ".pio" / f"build-{ENVIRONMENT}.lock"
     path.parent.mkdir(parents=True, exist_ok=True)
     try:
         handle = path.open("a+b")
@@ -145,9 +145,9 @@ def validate_project(project: Path):
             or not re.search(r"(?:^|\s)-DEPD_TYPE_13INCH(?:\s|$|=1(?:\s|$))", flags)
             or "EPD_TYPE_7INCH" in flags
             or any("EPD_TYPE" in flag for flag in config.get(section, "build_unflags", []))):
-        raise WorkflowError("epd13 muss ESP32-C6, Arduino und ausschließlich EPD_TYPE_13INCH verwenden.", 2)
+        raise WorkflowError(f"{ENVIRONMENT} muss ESP32-C6, Arduino und ausschließlich EPD_TYPE_13INCH verwenden.", 2)
     if config.get(section, "board_build.partitions", "") != "part.csv":
-        raise WorkflowError("epd13 muss die Projekt-Partitionstabelle part.csv verwenden.", 2)
+        raise WorkflowError(f"{ENVIRONMENT} muss die Projekt-Partitionstabelle part.csv verwenden.", 2)
     if Path(config.get("platformio", "build_dir")).resolve() != (project / ".pio/build").resolve():
         raise WorkflowError("Panel Studio erwartet die Builddateien unter .pio/build.", 2)
     validate_partition_csv(project / "part.csv")
@@ -263,12 +263,12 @@ def execute(arguments, project: Path, report):
     if arguments.action == "build":
         if not shutil.which("git"):
             raise WorkflowError("Git fehlt im PATH. Git installieren und Panel Studio neu starten.", 2)
-        report("==> Firmware mit PlatformIO bauen · epd13")
+        report(f"==> Firmware mit PlatformIO bauen · {ENVIRONMENT}")
         code, _ = run_tool("platformio", ["run", "--project-dir", str(project), "--environment", ENVIRONMENT], project, report)
         if code != 0:
             raise WorkflowError(f"PlatformIO-Build fehlgeschlagen (Exit {code}). Details stehen im Log.", 3)
     report("==> Flashdateien und Prüfsummen prüfen")
-    images = prepare_images(project / ".pio/build/epd13", ota_image_path(config), arguments.expected_sha256)
+    images = prepare_images(project / BUILD_DIRECTORY, ota_image_path(config), arguments.expected_sha256)
     app = images[-1]
     report(f"App: {len(app.data):,} Bytes · {len(app.data) / APP_CAPACITY:.1%} der Partition · {(APP_CAPACITY - len(app.data)) / 1024:.1f} KiB frei")
     if len(app.data) > APP_CAPACITY * 0.95:
@@ -297,7 +297,7 @@ def execute(arguments, project: Path, report):
 
 
 def main(argv=None) -> int:
-    parser = argparse.ArgumentParser(description="Panel Studio · epd13 · PlatformIO/esptool")
+    parser = argparse.ArgumentParser(description=f"Panel Studio · {ENVIRONMENT} · PlatformIO/esptool")
     parser.add_argument("action", choices=("build", "verify", "flash"))
     parser.add_argument("--project", type=Path, default=PROJECT_ROOT)
     parser.add_argument("--port", default="")

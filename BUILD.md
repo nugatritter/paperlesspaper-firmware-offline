@@ -1,547 +1,131 @@
-# Build- und Flash-Anleitung: 13,3-Zoll-Display
+# Firmware für das 13,3-Zoll-Panel erstellen und übertragen
 
-## Zweck und verbindliche Vorgaben für Build-Agenten
+Für das 13,3-Zoll-Panel mit ESP32-C6 und dem Spectra-6-Bildschirm EL133UF3 gibt es drei Firmwarevarianten. **PlatformIO, Panel Studio (GUI und CLI) und das Windows-Skript `build.ps1` verwenden standardmäßig `epd13-managed`.** Vor dem ersten Build das öffentliche HTTPS-Vertrauensprofil konfigurieren. Für die Supervisor-App zusätzlich das Freigabeprofil und für den festen Hallenbildserver das Bildserverprofil setzen. [Profilkonfiguration](#firmware-für-den-verwalteten-https-abruf)
 
-Dieses Dokument beschreibt den Firmware-Build für das paperlesspaper-Display mit 13,3 Zoll (Spectra 6, EL133UF3) und ESP32-C6.
+| PlatformIO-Umgebung | Einsatz | Anwendungsdatei (Pfad ab Firmwareverzeichnis) |
+| --- | --- | --- |
+| `epd13` | Reguläre Offline-Firmware | `.pio/build/epd13/firmware.bin` |
+| `epd13-managed` | Verwalteter HTTPS-Abruf, optional mit BLE-Notfalldienst und festem Bildserver | `.pio/build/epd13-managed/firmware.bin` |
+| `epd13-quarter-trial` | Manuell ausgelöster Werkstattversuch zum segmentweisen Akku-Refresh | `.pio/build/epd13-quarter-trial/firmware.bin` |
 
-- Als Arbeitsverzeichnis das Verzeichnis `paperlesspaper-firmware-offline` verwenden.
-- Den Build über Panel Studio bzw. dessen Python-CLI oder unter Windows über `build.ps1` ausführen. Beide Abläufe geben `epd13` ausdrücklich an, prüfen Konfiguration und Image und schreiben ein Log.
-- Bei direktem PlatformIO-Aufruf immer `-e epd13` angeben. Nicht auf `default_envs` verlassen: Der Standard ist `epd7`.
-- Den Exitcode des verwendeten Ablaufs auswerten. Nur Exitcode `0` bedeutet ein geprüftes, verwendbares Image.
-- Der bekannte serielle Port dieses Rechners ist `COM10`.
-- Ein Build allein programmiert kein Gerät. Hardware nur flashen, wenn der Auftrag dies ausdrücklich verlangt und das Zielgerät eindeutig bestimmt ist.
-- Vor einem Firmware-Wechsel von der Cloud-Firmware die gerätespezifischen Zertifikate sichern.
-- Niemals den gesamten Flash löschen und keine Dateisystem-Images flashen.
+Alle drei Umgebungen verwenden die Platinenkennung `esp32-c6-devkitm-1`, Arduino, die Compileroption `-DEPD_TYPE_13INCH` und dieselbe Partitionstabelle. `pio run` erstellt ohne weitere Optionen `epd13-managed`. Für die ältere Offline-Variante ausdrücklich `pio run -e epd13` wählen. Für das kleinere Panel gibt es außerdem `epd7-managed`. [PlatformIO-Konfiguration](platformio.ini) · [Partitionsaufteilung](part.csv)
 
-## Zielhardware
+## Arbeitsverzeichnis und Voraussetzungen
 
-| Eigenschaft | Wert |
-| --- | --- |
-| Display | Spectra 6, 13,3 Zoll, EL133UF3 |
-| Mikrocontroller | ESP32-C6 |
-| PlatformIO-Board-ID | `esp32-c6-devkitm-1` |
-| PlatformIO-Umgebung | `epd13` |
-| Build-Flag | `-DEPD_TYPE_13INCH` |
-| Partitionstabelle | `part.csv` |
+Wer das Projekt zum ersten Mal herunterlädt, muss das Git-Submodul mit der Firmware einbeziehen. Ist bereits eine vollständige Arbeitskopie vorhanden, genügt der Wechsel nach `paperlesspaper-firmware-offline`.
 
-Die Firmware wählt Displaytyp und zugehörige Abmessungen über das Build-Flag der Umgebung aus. Ein Build mit `epd7` ist für dieses Display nicht geeignet.
-
-## Panel Studio: direkter Ablauf für Windows, Linux und macOS
-
-Die [Python-GUI](desktop/README.md) bindet PlatformIO und esptool direkt ein.
-`build.ps1` wird dafür nicht gestartet. Unter Windows `desktop/start.cmd` öffnen,
-unter Linux/macOS `bash desktop/start.sh` ausführen. Die Starter installieren die
-benötigten Python-Pakete in `desktop/.venv`; Git muss zusätzlich im `PATH` stehen.
-
-Im Verzeichnis `desktop` lässt sich derselbe Ablauf ohne GUI starten, mit dem
-Python aus dieser virtuellen Umgebung:
-
-```text
-python -m panel_studio.firmware_cli build
-python -m panel_studio.firmware_cli verify
-python -m panel_studio.firmware_cli flash --port COM10 --baud 921600
-```
-
-Unter Linux/macOS den passenden `/dev/…`-Port einsetzen. `build` und `verify`
-öffnen keinen Port. `flash` verwendet das vorhandene Image ohne erneuten Build,
-prüft alle vier Flashdateien und schreibt nur die unten beschriebenen Bereiche.
-Die GUI verknüpft die Bestätigung mit dem SHA-256 des App-Images und schließt
-ihre serielle Konsole vor der Übergabe an esptool. Der CLI-Flashaufruf ist direkt
-wirksam und enthält keinen zusätzlichen Bestätigungsdialog.
-
-Logs: `.pio/logs/panel-studio-*.log`. Exitcodes: `0` Erfolg, `2` Voraussetzungen,
-`3` Build, `4` Imageprüfung, `5` Port, `6` Übertragung, `7` Bootloader,
-`130` Benutzerabbruch. Die folgenden PowerShell-Optionen gelten weiterhin für
-das eigenständige `build.ps1`, nicht für die Python-CLI.
-
-## Firmware bauen und flashen unter Linux und macOS
-
-Unter Linux und macOS wird `build.ps1` nicht verwendet. Build, Imageprüfung und
-Upload laufen über `panel_studio.firmware_cli` mit denselben Prüfungen und
-Exitcodes wie oben beschrieben. Die CI prüft diesen Ablauf auf `ubuntu-latest`
-und auf macOS mit Intel (`macos-15-intel`) (siehe [`.github/workflows/ci.yml`](.github/workflows/ci.yml)).
-Apple Silicon (`macos-latest`) ist in der CI vorerst ausgesetzt, weil GitHub dafür
-wiederholt keinen Runner zuteilen konnte; dort ist der Ablauf noch nicht geprüft.
-
-### 1. Systempakete installieren
-
-Benötigt werden Git, Python 3.10 oder neuer mit `venv` und für die Host-Tests ein
-C++17-Compiler. Die ESP32-Toolchain lädt PlatformIO selbst.
-
-| System | Befehl |
-| --- | --- |
-| Debian, Ubuntu | `sudo apt install git python3 python3-venv build-essential` |
-| Fedora | `sudo dnf install git python3 gcc-c++` |
-| Arch Linux | `sudo pacman -S git python base-devel` |
-| macOS | `xcode-select --install` (Git und `clang++`), danach `brew install python@3.12` |
-
-Für die Panel-Studio-GUI braucht Qt unter Linux zusätzlich die grafischen
-Systembibliotheken, unter Debian/Ubuntu etwa
-`sudo apt install libegl1 libxkbcommon-x11-0 libxcb-cursor0`. Für Build und
-Flash per CLI ist das nicht nötig.
-
-Unter macOS ist das mit den Command Line Tools ausgelieferte `/usr/bin/python3`
-oft älter als 3.10. `start.sh` verwendet das erste `python3` im `PATH`; nach
-`brew install` prüfen, dass `python3 --version` mindestens 3.10 meldet.
-
-### 2. Repository holen und Umgebung einrichten
-
-```bash
+```sh
 git clone --recurse-submodules https://github.com/nugatritter/eYellowBoard.git
 cd eYellowBoard/paperlesspaper-firmware-offline
+```
+
+PlatformIO speichert die erzeugten Dateien vorübergehend unter `.pio/build/`. Ändert sich die Konfiguration oder die PlatformIO-Version, kann PlatformIO auch die Dateien anderer Umgebungen entfernen. Bereits freigegebene Firmwaredateien deshalb vor dem nächsten Übersetzen mit ihrer Prüfsumme außerhalb von `.pio` aufbewahren.
+
+Alle folgenden Befehlsblöcke beginnen im Firmwareverzeichnis. Git muss über den Suchpfad `PATH` erreichbar sein. Beim ersten Lauf lädt PlatformIO die ESP32-Plattform, die Übersetzungswerkzeuge und die C++-Bibliotheken aus dem Internet. Für die Plattform ist Version `55.03.37` vorgegeben. Bei den Git-Bibliotheken GxEPD2 und SerialFlash ist kein bestimmter Änderungsstand festgelegt. Für den Standardbuild zeigt `pio pkg list -e epd13-managed` die tatsächlich verwendeten Versionen an. [PlatformIO-Konfiguration](platformio.ini)
+
+Panel Studio benötigt Python ab Version 3.10 mit `venv`. Die Startskripte richten die virtuelle Python-Umgebung unter `desktop/.venv` ein. Zum Installieren der Pakete sowie zum Erstellen und Prüfen der Firmware denselben Python-Interpreter verwenden. Zu den benötigten Paketen gehören PlatformIO Core (`>=6.1.19,<7`), esptool, pyserial, PySide6-Essentials sowie `littlefs-python` und `fatfs-ng` für die ESP32-Plattform. [Python-Abhängigkeiten](desktop/requirements.txt) · [Panel Studio](desktop/README.md)
+
+## Firmware unter Linux und macOS erstellen und übertragen
+
+### Umgebung einrichten und die Firmware für `epd13-managed` erstellen
+
+Unter Debian und Ubuntu installiert `sudo apt install git python3 python3-venv build-essential` die Voraussetzungen einschließlich eines C++17-Compilers für die optionalen Prüfungen auf dem Entwicklungsrechner. Unter Fedora lautet der Befehl `sudo dnf install git python3 gcc-c++`, unter Arch Linux heißen die Pakete `git python base-devel`. Unter macOS liefern die Xcode Command Line Tools (`xcode-select --install`) Git und den Compiler. Vor dem ersten Start mit `python3 --version` die verwendete Python-Version prüfen.
+
+```bash
 bash desktop/start.sh --install-only
+(cd desktop && .venv/bin/python -m panel_studio.firmware_cli build)
 ```
 
-`start.sh --install-only` legt `desktop/.venv` an und installiert PlatformIO
-Core, esptool, pyserial und PySide6 aus [`desktop/requirements.txt`](desktop/requirements.txt).
-Eine unter Windows angelegte `.venv` ist unter Linux/macOS nicht verwendbar;
-dann `desktop/.venv` löschen und den Befehl wiederholen.
-
-### 3. Bauen und prüfen
+Der Befehl `build` prüft die Projektkonfiguration, erstellt die Firmware für `epd13-managed` und prüft alle vier Dateien für die USB-Übertragung. Der Rückgabewert 0 bestätigt den Erfolg. Die geprüfte Anwendungsdatei liegt unter `.pio/build/epd13-managed/firmware.bin`. Bereits vorhandene Dateien lassen sich erneut prüfen.
 
 ```bash
-cd desktop
-.venv/bin/python -m panel_studio.firmware_cli build
+(cd desktop && .venv/bin/python -m panel_studio.firmware_cli verify)
 ```
 
-Der erste Build lädt Plattform, Toolchain und Bibliotheken (etwa 2 GB nach
-`~/.platformio`) und dauert einige Minuten. Ergebnis bei Exitcode `0`:
-`.pio/build/epd13/firmware.bin`. Ein vorhandenes Image ohne Neubau prüfen:
+Die grafische Oberfläche lässt sich mit `bash desktop/start.sh` öffnen. Die Befehle zum Erstellen und Prüfen der Firmware funktionieren auch ohne grafische Sitzung und ohne angeschlossenes Panel.
 
-```bash
-.venv/bin/python -m panel_studio.firmware_cli verify
-```
+### Seriellen Anschluss ermitteln und die Firmware übertragen
 
-Optional die Host-Tests (benötigen den epd13-Build für ArduinoJson):
-
-```bash
-cd ..
-desktop/.venv/bin/python tests/run_serial_console_host.py
-desktop/.venv/bin/python tests/run_partial_overlay_host.py
-```
-
-### 4. Seriellen Port finden
+Vor dem ersten Firmwarewechsel die [Zertifikate sichern](#speicherbereiche-und-zertifikate). Die Firmware nur bei ausdrücklichem Auftrag und auf das eindeutig identifizierte Gerät übertragen. Alle Programme schließen, die den seriellen Anschluss geöffnet halten.
 
 ```bash
 desktop/.venv/bin/python -m serial.tools.list_ports -v
 ```
 
-Das Panel erscheint mit der CP2102N-Kennung `10C4:EA60`:
-
-| System | Typischer Port |
-| --- | --- |
-| Linux | `/dev/ttyUSB0` (stabiler: `/dev/serial/by-id/usb-Silicon_Labs_CP2102N_…`) |
-| macOS | `/dev/cu.usbserial-…` (nicht `/dev/tty.usbserial-…` verwenden) |
-
-**Linux, Zugriffsrechte:** Der Benutzer muss den Port öffnen dürfen. Unter
-Debian/Ubuntu/Fedora die Gruppe `dialout`, unter Arch `uucp`:
+Die CP2102N-Brücke hat die USB-Kennung `10C4:EA60`. Unter Linux erscheint sie häufig als `/dev/ttyUSB0`, unter macOS als `/dev/cu.usbserial-…`. Im folgenden Befehl den tatsächlich angezeigten Anschluss einsetzen. Der Befehl überträgt die vorhandene geprüfte Firmware sofort, ohne sie neu zu erstellen oder eine weitere Bestätigung anzufordern.
 
 ```bash
-sudo usermod -aG dialout "$USER"   # Arch: uucp
+(cd desktop && .venv/bin/python -m panel_studio.firmware_cli flash --port /dev/ttyUSB0)
 ```
 
-Danach ab- und wieder anmelden. Alternativ die
-[PlatformIO-udev-Regeln](https://docs.platformio.org/en/latest/core/installation/udev-rules.html)
-installieren. Den Build oder Upload nicht mit `sudo` starten.
-
-**Linux, Port verschwindet nach dem Einstecken:** Unter Ubuntu kann das Paket
-`brltty` CP210x-Geräte belegen. Abhilfe: `sudo apt remove brltty`.
-
-**macOS, kein Port sichtbar:** Aktuelle macOS-Versionen erkennen die CP2102N
-in der Regel ohne Zusatztreiber. Erscheint kein `/dev/cu.usbserial-…`, zuerst
-ein anderes USB-Datenkabel probieren, dann den
-[Silicon-Labs-VCP-Treiber](https://www.silabs.com/developer-tools/usb-to-uart-bridge-vcp-drivers)
-installieren und unter **Systemeinstellungen → Datenschutz & Sicherheit** erlauben.
-
-### 5. Flashen
-
-Nur flashen, wenn das Zielgerät eindeutig bestimmt ist (siehe Vorgaben oben).
-Serial Monitor, Web-Oberfläche und Panel Studio vorher schließen.
+Das Kommandozeilenprogramm verwendet standardmäßig 921600 Baud und wartet bis zu 120 Sekunden, bis das Startprogramm im ROM (Bootloader) antwortet. Mit `--baud` und `--bootloader-timeout` lassen sich beide Werte ändern. Um die Startmeldungen zu lesen, nach der Übertragung die serielle Konsole öffnen und kurz die große Rücksetztaste drücken. Strg+C beendet die Konsole.
 
 ```bash
-cd desktop
-.venv/bin/python -m panel_studio.firmware_cli flash --port /dev/ttyUSB0 --baud 921600
+desktop/.venv/bin/python -m platformio device monitor -p /dev/ttyUSB0 -b 115200
 ```
 
-`flash` baut nicht neu, prüft alle vier Flashdateien, schaltet das Gerät per `B`
-in den ROM-Bootloader und schreibt nur die Bereiche aus der Tabelle in
-„Firmware auf das Gerät übertragen“. Schläft das Gerät, nach dem Hinweis den
-großen Reset-Knopf drücken. Ist das Gerät bereits von Hand im Bootloader
-(Boot-Knopf-Schritte unten), `--manual-bootloader` ergänzen. Nach dem
-erfolgreichen Upload den großen Reset-Knopf drücken.
+## Firmware unter Windows erstellen und übertragen
 
-Serielle Ausgabe danach ansehen (Beenden mit Strg+C):
+### Panel Studio und das Python-Kommandozeilenprogramm
 
-```bash
-.venv/bin/python -m platformio device monitor -p /dev/ttyUSB0 -b 115200
-```
-
-Alternativ startet `bash desktop/start.sh` Panel Studio mit denselben
-Funktionen als GUI.
-
-## Voraussetzungen
-
-### Erforderlich für den Firmware-Build
-
-- Für Panel Studio: Python 3.10 oder neuer, siehe [Desktop-Anleitung](desktop/README.md). Für `build.ps1`: Windows mit Windows PowerShell 5.1 oder PowerShell 7. Beide PowerShell-Versionen sind getestet.
-- Internetzugang und etwa 2 GB freier Speicher beim ersten Build.
-- Auf diesem Rechner ist die VS-Code-Erweiterung `platformio.platformio-ide` bereits installiert. `build.ps1` findet PlatformIO im `PATH` oder unter `%USERPROFILE%\.platformio\penv\Scripts`. Alternativ kann eine separat installierte PlatformIO-Core-CLI (`pio`) genutzt werden.
-- Git im `PATH`. GxEPD2 und SerialFlash werden per Git geladen.
-- PlatformIO lädt die ESP32-Plattform, den Arduino-Framework-Unterbau, Compiler, Upload-Werkzeuge und die Bibliotheken aus der Projektkonfiguration automatisch herunter.
-
-Das Repository pinnt keine Version der PlatformIO-Core-CLI. Die pioarduino-Plattform erwartet PlatformIO Core 6.1 oder neuer; `build.ps1` warnt bei älteren Versionen. Die Arduino-Framework-Version und die Toolchain kommen aus der konfigurierten PlatformIO-Plattform.
-
-Blockiert die PowerShell-Ausführungsrichtlinie das Skript, einmalig so starten:
+Für die grafische Oberfläche `desktop\start.cmd` öffnen. Für die Arbeit auf der Kommandozeile in PowerShell die Python-Umgebung einrichten und die benötigten Pakete auch bei einer vorhandenen Installation aktualisieren.
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\build.ps1
+.\desktop\start.ps1 -InstallOnly
+.\desktop\.venv\Scripts\python.exe -m pip install -r desktop\requirements.txt
+Push-Location desktop
+.\.venv\Scripts\python.exe -m panel_studio.firmware_cli build
+Pop-Location
 ```
 
-### Zusätzlich für USB-Flashen
+Zur Prüfung vorhandener Dateien im Python-Aufruf `verify` anstelle von `build` verwenden. Für eine beauftragte Übertragung an derselben Stelle `flash --port COM10` einsetzen und `COM10` durch den ermittelten Anschluss ersetzen. In der grafischen Oberfläche gilt die Bestätigung für die Datei mit der angezeigten SHA-256-Prüfsumme. Vor der Übertragung gibt Panel Studio seine serielle Konsole frei. [Anleitung zu Panel Studio](desktop/README.md)
 
-- USB-Datenkabel und ein freier serieller Anschluss.
-- Bei Windows gegebenenfalls der Silicon Labs CP210x USB-to-UART-Treiber. Fehlt der Treiber, kann das Gerät im Geräte-Manager als `CP2102N USB to UART Bridge Controller` unter „Andere Geräte“ erscheinen. `build.ps1 -Upload` erkennt diesen Zustand und meldet ihn.
-- Das Gerät muss im ROM-Bootloader sein. Der ESP32-C6-Boardaufbau setzt den Bootloader nicht zuverlässig automatisch zurück.
+### Eigenständiges PowerShell-Skript
 
-## Firmware-Abhängigkeiten
-
-Die maßgebliche Konfiguration ist [`platformio.ini`](./platformio.ini).
-
-| Abhängigkeit | Deklaration in `platformio.ini` |
-| --- | --- |
-| ESP32-Plattform | `https://github.com/pioarduino/platform-espressif32/releases/download/55.03.37/platform-espressif32.zip` |
-| Framework | `arduino` (von der Plattform bereitgestellt) |
-| Board | `esp32-c6-devkitm-1` |
-| GxEPD2 | `https://github.com/smarthomeagentur/GxEPD2.git` |
-| SerialFlash | `https://github.com/smarthomeagentur/SerialFlash.git` |
-| Adafruit GFX Library | `adafruit/Adafruit GFX Library@^1.11.11` |
-| ArduinoJson | `bblanchon/ArduinoJson@^7.3.0` |
-| U8g2 for Adafruit GFX | `olikraus/U8g2_for_Adafruit_GFX@^1.8.0` |
-| KXTJ3-1057 | `ldab/KXTJ3-1057@^0.1.1` |
-| NimBLE-Arduino | `h2zero/NimBLE-Arduino@^2.3.4` |
-| QRCode | `ricmoo/QRCode@^0.0.1` |
-| JPEGDEC | `bitbank2/JPEGDEC@^1.8.4` |
-| SdFat | `greiman/SdFat@^2.2.2` |
-
-Die C/C++-Standardbibliothek sowie ESP32-/Arduino-Komponenten wie Wi-Fi, SPI, Wire, Preferences, Update und SPIFFS werden über Toolchain und Framework bereitgestellt; sie sind keine zusätzlichen `lib_deps`.
-
-Die beiden Git-Abhängigkeiten GxEPD2 und SerialFlash sind in der Projektdatei nicht auf einen Tag oder Commit festgelegt. Die übrigen Bibliotheken verwenden die oben angegebenen Versionsbereiche. `build.ps1` protokolliert deshalb bei jedem Build die tatsächlich aufgelösten Plattform- und Bibliotheksversionen im Log und zeigt die Commits der Git-Bibliotheken in der Zusammenfassung.
-
-Beim geprüften Build am 17.11.2026 wurden diese Versionen aufgelöst:
-
-| Paket | Aufgelöste Version |
-| --- | --- |
-| Plattform espressif32 | 55.3.37 |
-| framework-arduinoespressif32 | 3.3.7 |
-| toolchain-riscv32-esp | 14.2.0+20251107 |
-| tool-esptoolpy | 5.1.2 |
-| GxEPD2 | 1.6.7+sha.ffb2031 |
-| SerialFlash | 0.6.0+sha.13f477b |
-
-Zwei Builds desselben Quellstands sind nicht bitidentisch, weil die Kompilierzeit ins Image eingeht. Die SHA-256-Summe identifiziert also ein einzelnes Build-Ergebnis, nicht einen Quellstand.
-
-### Optionale Konfiguration
-
-`set_env.py` wird als PlatformIO-Pre-Script ausgeführt. Eine `.env`-Datei ist optional. Fehlt sie, gibt das Script `Warning: .env file not found.` aus und der Build läuft weiter. Vorhandene `KEY=value`-Einträge werden als C/C++-Definitionen ergänzt. `build.ps1` meldet nur, ob eine `.env` vorhanden ist, und schreibt ihren Inhalt nie ins Log. Keine Geheimnisse in Git einchecken.
-
-## Firmware bauen unter Windows mit build.ps1
-
-Linux und macOS: siehe [Firmware bauen und flashen unter Linux und macOS](#firmware-bauen-und-flashen-unter-linux-und-macos).
-
-Im Firmware-Projektverzeichnis in PowerShell oder im VS-Code-Terminal ausführen:
+`build.ps1` benötigt Windows PowerShell ab Version 5.1 oder PowerShell 7 sowie das installierte PlatformIO-Kommandozeilenprogramm. Das Skript sucht dieses Programm unter anderem im `PATH` und in der persönlichen PlatformIO-Umgebung. Ohne Argumente erstellt und prüft es die Anwendungsdatei. Vor einer Übertragung prüft es zusätzlich den Anschluss und die Begleitdateien. [Skript und Parameterhilfe](build.ps1)
 
 ```powershell
-cd F:\eYellowBoard\paperlesspaper-firmware-offline
 .\build.ps1
 ```
 
-Das Skript baut ausschließlich `epd13` und flasht ohne `-Upload` nichts. Das App-Image liegt danach hier:
-
-```text
-.pio\build\epd13\firmware.bin
-```
-
-### Ablauf
-
-| Schritt | Was geprüft oder getan wird | Abbruch mit Exitcode |
-| --- | --- | --- |
-| 1. Umgebung prüfen | PowerShell-Version, Projektdateien, PlatformIO und dessen Version, Git, Git-Revision und lokale Änderungen, freier Speicher, `.env` | 2 |
-| 2. Projektkonfiguration prüfen | `[env:epd13]` vorhanden, Build-Flag `-DEPD_TYPE_13INCH` gesetzt und `-DEPD_TYPE_7INCH` nicht, Board `esp32-c6-devkitm-1`, Partitionstabelle `part.csv`, Größe von `app0` und `app1` | 2 |
-| 3. Firmware bauen | `pio run -e epd13`, optional vorher Bereinigung. Bei erkannten Netzwerkfehlern folgt nach 15 Sekunden automatisch ein zweiter Versuch. | 3 |
-| 4. App-Image prüfen | Magic Byte `0xE9`, Segmentanzahl, Chip-ID 13 (ESP32-C6), App-Beschreibung (kein Bootloader- oder Komplett-Image), angehängter SHA-256-Hash, Größe gegen die App-Partition, Aktualität gegenüber den Quellen, Gegenprüfung mit `esptool image-info` | 4 |
-| 5. Paketversionen protokollieren | `pio pkg list -e epd13` ins Log, Commits der Git-Bibliotheken in die Zusammenfassung | nur Warnung |
-| 6. Upload (nur mit `-Upload`) | Port vorhanden, Gerät ist eine CP210x-Brücke oder ein Espressif-USB-Gerät, Treiber in Ordnung. Bootloader, Partitionstabelle und otadata vorhanden und plausibel. Danach Wechsel in den ROM-Bootloader per `B` und Upload genau der geprüften Dateien direkt mit esptool, mit Hash-Verifikation. Mit `-WhatIf` endet der Schritt nach Port- und Imageprüfung. | 4, 5, 6 oder 7 |
-
-Die Image-Prüfungen entsprechen denen der Web-Oberfläche in [`web/src/DeviceBleInterface.js`](./web/src/DeviceBleInterface.js). Ein Image, das `build.ps1` akzeptiert, akzeptiert also auch die Web-Oberfläche.
-
-Eine Sperrdatei unter `.pio` verhindert zwei gleichzeitige Läufe. Das Skript setzt für PlatformIO und esptool UTF-8-Ausgabe und stellt Umgebungsvariablen und Konsolenkodierung danach wieder her.
-
-### Parameter
-
-| Parameter | Wirkung |
+| Aufgabe | Befehl im Firmwareverzeichnis |
 | --- | --- |
-| ohne Parameter | Bauen und prüfen, kein Upload |
-| `-Clean` | Vorher die Build-Ausgabe von `epd13` löschen. Heruntergeladene Bibliotheken bleiben erhalten. |
-| `-VerifyOnly` | Nicht bauen, nur das vorhandene Image prüfen. Mit `-Upload` wird es ohne Neubau geflasht. Nicht mit `-Clean` kombinierbar. |
-| `-Upload` | Nach Build und Prüfung das Gerät in den ROM-Bootloader schalten und per USB flashen |
-| `-WhatIf` | Mit `-Upload`: alles bis zur Portprüfung ausführen und den Upload nur anzeigen. Das Gerät wird nicht angesprochen. |
-| `-NoAutoBootloader` | Kein `B` senden. Das Gerät muss bereits von Hand im ROM-Bootloader sein. |
-| `-BootloaderTimeout n` | Wartezeit in Sekunden bis zum ROM-Bootloader, Standard 60 |
-| `-Port COMx` | Port für den Upload, Standard `COM10` |
-| `-UploadBaud n` | Baudrate für den Upload, Standard `2000000`. Bei Abbrüchen, etwa mit anderer USB-Brücke, langem Kabel oder USB-Hub, `921600` verwenden. |
-| `-Monitor` | Mit `-Upload`: nach erfolgreichem Upload den seriellen Monitor mit Exception-Decoder öffnen. Danach Reset drücken. Beenden mit Strg+C. |
-| `-Verbose` | Ausführliche PlatformIO-Ausgabe (`pio -v`) und Ausgabe aller Hilfsbefehle |
-| `-KeepLogs n` | Anzahl der aufbewahrten Logdateien, Standard 20 |
+| Vorhandene Anwendungsdatei prüfen | `.\build.ps1 -VerifyOnly` |
+| Bisherige Ausgabedateien für `epd13-managed` bereinigen und Firmware neu erstellen | `.\build.ps1 -Clean` |
+| Dateien und Anschluss prüfen, Übertragung simulieren | `.\build.ps1 -VerifyOnly -Upload -WhatIf -Port COM10` |
+| Dieselben Dateien auf das ausgewählte Gerät schreiben | `.\build.ps1 -VerifyOnly -Upload -Port COM10` |
+| Firmware erstellen, übertragen und die serielle Konsole öffnen | `.\build.ps1 -Upload -Monitor -Port COM10` |
 
-`Get-Help .\build.ps1 -Detailed` zeigt dieselben Informationen im Terminal.
+Das Skript verwendet standardmäßig `COM10`. Den tatsächlichen Anschluss im Geräte-Manager unter „Anschlüsse (COM & LPT)“ ermitteln. Die Übertragungsrate beträgt standardmäßig **2000000 Baud**, die Wartezeit auf das Startprogramm **60 Sekunden**. Mit `-UploadBaud 921600` und `-BootloaderTimeout 120` lassen sich beide Werte ändern. Bei `-WhatIf` simuliert das Skript den Schreibvorgang, ohne den Anschluss zu öffnen. Ohne `-VerifyOnly` erstellt es auch bei der Simulation die Firmware. Weitere Optionen zeigt `Get-Help .\build.ps1 -Detailed`.
 
-### Exitcodes
+## Firmware für den verwalteten HTTPS-Abruf
 
-| Code | Bedeutung |
+Alle Build-Werkzeuge lesen dieselben Profilpfade. Für wiederholte Builds und für Panel Studio lassen sie sich in der lokalen, von Git ignorierten Datei `.env` im Firmwareverzeichnis hinterlegen. Relative Pfade beginnen im Firmwareverzeichnis. Gleichnamige Umgebungsvariablen haben Vorrang. Die folgenden Beispielpfade durch die vorhandenen öffentlichen Header ersetzen.
+
+```dotenv
+PANEL_TRUST_CONFIG=/pfad/zum/vertrauensprofil.h
+PANEL_EMERGENCY_CONFIG=/pfad/zum/freigabeschluessel.h
+PANEL_FIXED_IMAGE_CONFIG=profiles/eyellowboard_image.h
+```
+
+Für die aktuelle Pilotwerkstatt am Pi sind alle drei Pfade in der lokalen `.env` gesetzt. Das Profil `profiles/eyellowboard_management.h` verbindet den Zertifikatsnamen `eYellowboard.local:8443` mit der WLAN-Adresse `192.168.50.1`. Zum Nachbauen im Firmwareverzeichnis:
+
+```bash
+PANEL_TRUST_CONFIG=profiles/eyellowboard_management.h \
+PANEL_EMERGENCY_CONFIG=profiles/eyellowboard_pilot_issuer.h \
+PANEL_FIXED_IMAGE_CONFIG=profiles/eyellowboard_image.h \
+desktop/.venv/bin/python -m platformio run -e epd13-managed
+```
+
+Die letzten beiden Zeilen sind je nach Einsatz optional. Fehlt das erforderliche Vertrauensprofil, meldet der Build den Konfigurationsfehler. [Skript zum Einlesen der Konfiguration](set_env.py)
+
+| Umgebungsvariable | Inhalt und Verwendung |
 | --- | --- |
-| 0 | Erfolg. Das Image ist geprüft; mit `-Upload` ist es auch geschrieben und verifiziert. |
-| 1 | Unerwarteter Fehler im Skript. Position und Stacktrace stehen im Log. |
-| 2 | Voraussetzungen oder Projektkonfiguration fehlerhaft, ungültige Parameterkombination oder paralleler Lauf |
-| 3 | Build fehlgeschlagen |
-| 4 | App-Image ungültig |
-| 5 | Serieller Port fehlt, ist belegt oder gehört nicht zum Zielgerät. Es wurde nichts geschrieben. |
-| 6 | Upload fehlgeschlagen |
-| 7 | Gerät nicht in den ROM-Bootloader gekommen. Es wurde nichts geschrieben. |
-
-### Ausgabe und Log
-
-Jede Zeile auf der Konsole trägt eine Kennung: `[OK]`, `[WARNUNG]`, `[FEHLER]` oder `[HINWEIS]`. Ausgeführte Befehle beginnen mit `>`. Am Ende folgt immer eine Zusammenfassung mit Dauer und Status jeder Phase, PlatformIO-Version, Git-Revision, Speicherauslastung, Image-Pfad, Größe, SHA-256, Git-Bibliotheken, Upload-Status und allen Warnungen.
-
-Im Fehlerfall wiederholt die Zusammenfassung die relevanten Fehlerzeilen, nennt die Ursache und gibt konkrete Hinweise für bekannte Fehlerbilder. Die letzte Zeile lautet immer `ERGEBNIS: Erfolg.` oder `ERGEBNIS: fehlgeschlagen (Exitcode n).`
-
-Das vollständige Protokoll liegt unter `.pio\logs\build-epd13-<Datum>-<Uhrzeit>.log`. Es enthält mit Zeitstempel jede Ausgabezeile, jeden Befehl mit Exitcode, den Git-Status und die vollständige Paketliste. Die 20 neuesten Logs bleiben erhalten.
-
-### Erfolgskriterien
-
-Ein Build ist erfolgreich, wenn der Exitcode `0` ist und die letzte Zeile `[OK] ERGEBNIS: Erfolg.` lautet. Beim geprüften Stand ergaben sich diese Werte:
-
-| Kennzahl | Wert |
-| --- | --- |
-| Größe von `firmware.bin` | 1.794.320 Bytes |
-| Belegung der App-Partition | 94,4 %, 103,7 KB frei |
-| Flash laut PlatformIO | 91,4 % |
-| RAM laut PlatformIO | 62,8 % |
-| Dauer mit `-Clean` | etwa 4 Minuten |
-| Dauer ohne Änderungen | etwa 30 Sekunden |
-
-PlatformIO zählt nur die Programmabschnitte. Die Belegung der App-Partition bezieht sich auf die Datei mit Headern, Ausrichtung und Hash und ist deshalb höher. Sinkt der freie Platz unter 5 %, gibt `build.ps1` eine Warnung aus.
-
-### Direkter PlatformIO-Aufruf
-
-Ein direkter PlatformIO-Aufruf ohne `build.ps1` oder `firmware_cli` baut nur; Konfigurations- und Imageprüfung sowie das Log entfallen. Unter Linux/macOS dafür `firmware_cli` verwenden (siehe oben). Die Befehle lauten (unter Linux/macOS ohne installiertes `pio` jeweils `desktop/.venv/bin/python -m platformio` statt `pio`):
-
-```text
-pio run -e epd13              # bauen
-pio run -e epd13 -t clean     # Build-Ausgabe löschen
-pio run -e epd13 -v           # ausführliche Ausgabe
-pio pkg list -e epd13         # aufgelöste Versionen anzeigen
-```
-
-Wird die Ausgabe von `pio` unter Windows umgeleitet, bricht `pio pkg list` mit `UnicodeEncodeError` ab. Vorher `$env:PYTHONUTF8 = '1'` setzen.
-
-## Firmware auf das Gerät übertragen
-
-### Variante A: Skript mit explizitem USB-Upload
-
-1. Das Gerät per USB anschließen. Serial Monitor und Web-Oberfläche schließen, damit der Port frei ist.
-2. Optional den Ablauf zuerst simulieren. Das Skript baut, prüft Image und Port und zeigt, was geschrieben würde, ohne das Gerät anzusprechen:
-
-   ```powershell
-   .\build.ps1 -Upload -WhatIf
-   ```
-
-3. Den Upload starten:
-
-   ```powershell
-   .\build.ps1 -Upload
-   ```
-
-   Bei anderem Port:
-
-   ```powershell
-   .\build.ps1 -Upload -Port COM11
-   ```
-
-4. Erscheint `[HINWEIS] Keine Reaktion. Jetzt den großen Reset-Knopf einmal kurz drücken`, den Reset-Knopf einmal drücken. Das Skript wartet bis zu 60 Sekunden.
-5. Nach `[OK] Upload auf COM10 erfolgreich.` den großen Reset-Knopf drücken. Das Board hat keinen automatischen Reset; ohne diesen Schritt startet die neue Firmware nicht.
-6. Optional die serielle Ausgabe prüfen. Beim Start erscheint `[MAIN] test mode check...`. Am bequemsten öffnet das Skript den Monitor gleich nach dem Upload; dann erst Reset drücken, damit die Startausgabe vollständig erscheint:
-
-   ```powershell
-   .\build.ps1 -Upload -Monitor
-   ```
-
-   Ohne Skript:
-
-   ```powershell
-   pio device monitor -p COM10 -b 115200
-   ```
-
-   Den Monitor vor dem nächsten Upload schließen, sonst ist der Port belegt.
-
-Mehrere Geräte nacheinander mit demselben Image flashen, ohne jedes Mal zu bauen:
-
-```powershell
-.\build.ps1 -VerifyOnly -Upload -Port COM10
-```
-
-Vor dem Upload listet das Skript alle seriellen Ports auf. Es bricht mit Exitcode 5 ab, ohne etwas zu schreiben, wenn der Port fehlt, keine CP210x-Brücke und kein Espressif-USB-Gerät ist, ein Treiberproblem meldet oder belegt ist. Sind mehrere mögliche Zielgeräte angeschlossen, warnt es. Die Upload-Geschwindigkeit ist standardmäßig `2000000` Baud, am 17.11.2026 mit der CP2102N-Brücke des Geräts stabil getestet. Mit `-UploadBaud 921600` lässt sie sich bei Übertragungsfehlern senken. Der direkte PlatformIO-Upload nutzt weiterhin `upload_speed = 921600` aus `platformio.ini`.
-
-Danach bringt das Skript das Gerät ohne Boot-Knopf in den ROM-Bootloader, wie die Web-Oberfläche:
-
-1. esptool fragt nur lesend und ohne Reset, ob der ROM-Bootloader bereits antwortet. Das ist der Fall, wenn das Gerät von Hand in den Bootloader gebracht wurde.
-2. Sonst sendet das Skript alle 100 ms das Zeichen `B` mit 115200 Baud. Die Firmware startet daraufhin in den ROM-Bootloader neu, wenn sie gerade startet oder im Setup-Modus ist und USB-Versorgung erkennt. Ein Gerät im Setup-Modus wechselt sofort.
-3. Kommt nach 4 Sekunden keine Reaktion, bittet das Skript um einen Druck auf Reset. Das schlafende Gerät startet dann und reagiert auf `B`.
-4. Startet eine Firmware, die `B` nicht kennt, nennt das Skript nach 8 Sekunden die Schritte mit dem Boot-Knopf und wartet weiter.
-5. Das Gerät gilt als bereit, sobald die ROM-Ausgabe `waiting for download` erscheint. Bleibt sie innerhalb der Wartezeit aus, endet das Skript mit Exitcode 7, ohne etwas zu schreiben.
-
-Mit `-NoAutoBootloader` entfällt dieser Schritt. Das Gerät muss dann bereits von Hand im Bootloader sein. Die Wartezeit lässt sich mit `-BootloaderTimeout` ändern.
-
-Der Upload schreibt diese Bereiche:
-
-| Adresse | Inhalt |
-| --- | --- |
-| `0x0` | Bootloader (`bootloader.bin`) |
-| `0x8000` | Partitionstabelle (`partitions.bin`) |
-| `0xE000` | otadata (`boot_app0.bin`), damit der Bootloader `app0` startet |
-| `0x10000` | App-Image (`firmware.bin`) |
-
-Die Partition `spiffs` bei `0x3B0000` mit den Zertifikaten wird nicht beschrieben. esptool verifiziert jeden geschriebenen Bereich per Hash; das Skript zählt diese Bestätigungen.
-
-`build.ps1` ruft für den Upload esptool direkt auf, nicht `pio run -t upload`. Gründe:
-
-- Es werden genau die geprüften Dateien geschrieben. `pio run -t upload` baut vorher inkrementell und kann ein anderes als das geprüfte Image flashen. Das Ziel `-t nobuild` ist mit dieser Plattform nicht nutzbar, weil esptool dann keine Flash-Adressen erhält.
-- Der zweite PlatformIO-Lauf mit Abhängigkeitsanalyse entfällt.
-- Mit `--flash-mode keep --flash-freq keep --flash-size keep` übernimmt esptool die Werte aus den Image-Headern (DIO, 80 MHz, 4 MB). Die Bytes bleiben unverändert, die Adressen entsprechen dem PlatformIO-Upload.
-
-Die SHA-256-Summen aller vier Dateien stehen im Log. Unmittelbar vor dem Schreiben prüft das Skript sie erneut und bricht ab, falls ein paralleler Build eine Datei verändert hat.
-
-Ein automatischer Start der neuen Firmware nach dem Upload ist nicht eingebaut. Das Board verdrahtet RTS nicht mit Reset, und esptool unterstützt den Watchdog-Reset für den ESP32-C6 bewusst nicht. Zudem setzt die Firmware beim Wechsel per `B` das Flag `LP_AON_FORCE_DOWNLOAD_BOOT`, das einen Watchdog-Reset möglicherweise überdauert. Eine solche Lösung müsste erst am Gerät geprüft werden.
-
-Alternativ kann der Upload direkt über PlatformIO gestartet werden. Dabei entfallen Portprüfung und Image-Prüfung:
-
-```powershell
-pio run -e epd13 -t upload --upload-port COM10
-```
-
-Wenn das Gerät nicht in den Bootloader wechselt, etwa mit einer älteren Firmware ohne `B`-Kommando oder einer Firmware, die nicht mehr startet:
-
-1. Den kleinen Knopf unter der Holzabdeckung gedrückt halten.
-2. Kurz den großen Reset-Knopf drücken.
-3. Den kleinen Knopf loslassen.
-4. Den Upload sofort erneut starten, am besten mit `.\build.ps1 -Upload -NoAutoBootloader`.
-
-### Variante B: Eigene Firmware über die Web-Oberfläche
-
-Die Upstream-Web-Oberfläche unterstützt USB-Flashen und Firmware-Updates über Bluetooth:
-
-1. Mit `.\build.ps1` bauen. Für ein bereits vorhandenes Image genügt `.\build.ps1 -VerifyOnly`.
-2. Die Web-Oberfläche in Chrome, Edge oder Opera öffnen.
-3. Im Bereich **Firmware** die Option für eigene Firmware auswählen.
-4. `.pio\build\epd13\firmware.bin` auswählen.
-5. USB oder Bluetooth als Übertragungsweg wählen und den Anweisungen folgen. Bei USB im Portdialog `COM10` auswählen.
-
-Für Bluetooth das Gerät zuvor mit Reset in den Setup-Modus bringen und verbinden. Für USB werden Web Serial und ein erreichbarer serieller Port benötigt; ein offener Serial Monitor blockiert ihn. Die Web-Oberfläche akzeptiert das PlatformIO-App-Image `firmware.bin`, nicht ein Bootloader-, kombiniertes Flash- oder Dateisystem-Image.
-
-Soll die Web-Oberfläche lokal aus diesem Checkout gestartet werden, ist das optional und nicht Teil des Firmware-Builds:
-
-```powershell
-cd F:\eYellowBoard\paperlesspaper-firmware-offline\web
-npm install
-npm run dev
-```
-
-Node.js und npm sowie die in [`web/package.json`](./web/package.json) aufgeführten Pakete werden dafür benötigt.
-
-## Flash-Sicherheit
-
-- Die Partition `spiffs` beginnt laut [`part.csv`](./part.csv) bei `0x3B0000` und ist `0x40000` Bytes groß. Die Cloud-Firmware speichert dort gerätespezifische Zertifikate.
-- Vor dem Wechsel von der Cloud-Firmware Zertifikate über die Web-Oberfläche sichern.
-- Kein `erase_flash`, keinen vollständigen Flash-Reset und kein SPIFFS-/Dateisystem-Image verwenden.
-- `build.ps1` schreibt nur die vier Bereiche aus der Tabelle oben und nie `spiffs`. Ohne `-Upload` oder mit `-WhatIf` öffnet es den seriellen Port nicht.
-- Vor dem Flashen prüfen, dass das Image mit `epd13` erstellt wurde und tatsächlich `.pio\build\epd13\firmware.bin` ausgewählt ist. `build.ps1` prüft beides.
-
-Weitere Gerätehinweise und die Beschreibung des Bootloaders stehen in [`README.md`](./README.md) unter „Build from source“, „Buttons“, „Certificates“ und „USB flashing“.
-
-## Fehlerbehebung
-
-Zuerst die Zusammenfassung am Ende der Ausgabe lesen. Sie nennt Ursache und Hinweise. Für Details das Log unter `.pio\logs` öffnen oder mit `-Verbose` wiederholen.
-
-| Meldung oder Symptom | Ursache | Abhilfe |
-| --- | --- | --- |
-| „Die Ausführung von Skripts ist auf diesem System deaktiviert“ | PowerShell-Ausführungsrichtlinie | `powershell -ExecutionPolicy Bypass -File .\build.ps1` oder einmalig `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned`. Heruntergeladene Datei mit `Unblock-File .\build.ps1` freigeben. |
-| Exit 2: „PlatformIO CLI nicht gefunden“ | PlatformIO Core nicht installiert oder nicht initialisiert | VS Code mit der PlatformIO-Erweiterung öffnen und die Installation abwarten |
-| Exit 2: „Git nicht gefunden“ | Git fehlt im `PATH` | Git installieren, Terminal neu starten |
-| Exit 2: „Ein anderer Lauf von build.ps1 … ist noch aktiv“ | Paralleler Lauf | Abwarten. Ohne laufenden Build `.pio\build-epd13.lock` löschen. |
-| Exit 2: Build-Flag, Board oder Partitionstabelle falsch | `platformio.ini` verändert | `[env:epd13]` gegen die Tabelle „Zielhardware“ prüfen |
-| Exit 3 mit `HTTPClientError`, `ConnectionError` o. ä. | Netzwerk beim Paket-Download | Das Skript versucht es bereits einmal erneut. Internetzugang, Proxy und Firewall prüfen. |
-| Exit 3 mit `fatal error: …: No such file or directory` | Bibliothek unvollständig geladen | `.\build.ps1 -Clean`. Hilft das nicht, `.pio\libdeps\epd13` löschen und neu bauen. |
-| Exit 3 mit `will not fit in region` | Firmware zu groß für `app0`/`app1` | Code verkleinern. Die Partitionstabelle nicht ändern, weil `spiffs` mit den Zertifikaten fest liegt. |
-| Exit 3 mit `WinError 32` oder `Permission denied` | Datei durch anderen Prozess gesperrt | Parallele Builds, PlatformIO-IntelliSense oder Virenscanner prüfen |
-| `*** WARNING: Windows Long Path Support is disabled ***` | Hinweis der Plattform, kein Fehler | Der Build läuft weiter. Optional als Administrator lange Pfade aktivieren. |
-| Exit 4 | Image beschädigt, falscher Typ oder zu groß | `.\build.ps1 -Clean` |
-| Warnung „Das Image ist älter als …“ bei `-VerifyOnly` | Quellen nach dem letzten Build geändert | Ohne `-VerifyOnly` bauen |
-| Exit 5: „Port … nicht gefunden“ | Kabel, Treiber oder falscher Port | Datenkabel prüfen, CP210x-Treiber installieren, Port mit `-Port` angeben |
-| Exit 5: „… gehört nicht zum Zielgerät“ | Port gehört zu einem anderen Gerät | Den in der Portliste angezeigten CP210x-Port angeben |
-| Exit 5: „… ist von einem anderen Programm belegt“ | Port belegt | Serial Monitor, Web-Oberfläche und Terminalprogramme schließen |
-| Exit 7 ohne serielle Ausgabe vom Gerät | Gerät schläft und Reset wurde nicht gedrückt, oder Kabel ohne Datenleitungen | Erneut starten und Reset drücken, sobald der Hinweis erscheint. Datenkabel prüfen. |
-| Exit 7 nach Warnung „reagiert aber nicht auf 'B'“ | Firmware kennt das Kommando nicht oder erkennt keine USB-Versorgung | Boot-Knopf-Schritte oben ausführen, dann `.\build.ps1 -Upload -NoAutoBootloader` |
-| Exit 6 mit `Failed to connect` oder `No serial data received` | Gerät hat den Bootloader vor dem Upload wieder verlassen | Erneut starten. Bei `-NoAutoBootloader` die Bootloader-Schritte oben wiederholen. |
-| Exit 6 mit `PermissionError` oder „Zugriff verweigert“ | Port belegt | Serial Monitor, Web-Oberfläche und Terminalprogramme schließen |
-| Upload erfolgreich, Display unverändert | Kein Reset nach dem Upload | Großen Reset-Knopf drücken und die serielle Ausgabe prüfen |
-
-## Nicht erforderliche Abhängigkeiten
-
-Die folgenden Abhängigkeiten sind nicht für `pio run -e epd13` erforderlich:
-
-- Web-UI: Node.js/npm und Pakete aus `web/package.json`.
-- HIL-Tests: Python-Pakete aus [`hil/requirements.txt`](./hil/requirements.txt), reale Testhardware und Testbench.
-- Web-UI-Tests: Python-Pakete aus [`webtest/requirements.txt`](./webtest/requirements.txt) sowie Playwright/Chromium.
-
-## Quellen
-
-### Projektquellen
-
-- [`platformio.ini`](./platformio.ini): PlatformIO-Plattform, Board, Framework, Bibliotheken, Build-Flags und Upload-Geschwindigkeit.
-- [`build.ps1`](./build.ps1): empfohlener Build-, Prüf- und optionaler USB-Upload-Ablauf.
-- [`part.csv`](./part.csv): Flash- und Partitionslayout.
-- [`set_env.py`](./set_env.py): optionales Einlesen von `.env`-Definitionen.
-- [`README.md`](./README.md): Hardwareanforderungen, Build-Befehle, Bootloader, Zertifikate und Web-Flasher.
-- [`copilot-instructions.md`](./copilot-instructions.md): Projektbeschreibung und Hardwarekontext.
-- [`src/main.cpp`](./src/main.cpp) und [`src/epaper_display.h`](./src/epaper_display.h): Displaytyp-Auswahl über `EPD_TYPE_13INCH`.
-- [`web/src/DeviceBleInterface.js`](./web/src/DeviceBleInterface.js) und [`web/src/serialBoot.js`](./web/src/serialBoot.js): App-Image-Prüfung und USB-Bootloader-Ablauf in der Web-Oberfläche.
-- [`web/package.json`](./web/package.json): optionale Web-UI-Abhängigkeiten.
-- [`hil/requirements.txt`](./hil/requirements.txt) und [`webtest/requirements.txt`](./webtest/requirements.txt): optionale Testabhängigkeiten.
-- Checkout-Revision beim Erstellen und Prüfen dieses Dokuments: `9bc585dd468f418c0253801af26ec03ed2993ec7`.
-
-### Externe Quellen
-
-- [paperlesspaper Offline Firmware – Upstream-Repository](https://github.com/paperlesspaper/paperlesspaper-firmware-offline)
-- [Upstream-Buildanleitung](https://github.com/paperlesspaper/paperlesspaper-firmware-offline#build-from-source)
-- [Upstream-README: Buttons](https://github.com/paperlesspaper/paperlesspaper-firmware-offline#buttons)
-- [Upstream-README: Certificates](https://github.com/paperlesspaper/paperlesspaper-firmware-offline#certificates)
-- [PlatformIO: Projektkonfiguration](https://docs.platformio.org/page/projectconf/index.html)
-- [PlatformIO: Umgebungsvariablen](https://docs.platformio.org/page/envvars.html)
-- [pioarduino ESP32-Plattform, Release 55.03.37](https://github.com/pioarduino/platform-espressif32/releases/tag/55.03.37)
-- [esptool-Dokumentation](https://docs.espressif.com/projects/esptool/)
-- [PlatformIO Registry: Adafruit GFX Library](https://registry.platformio.org/libraries/adafruit/Adafruit%20GFX%20Library)
-- [PlatformIO Registry: ArduinoJson](https://registry.platformio.org/libraries/bblanchon/ArduinoJson)
-- [PlatformIO Registry: U8g2 for Adafruit GFX](https://registry.platformio.org/libraries/olikraus/U8g2_for_Adafruit_GFX)
-- [PlatformIO Registry: KXTJ3-1057](https://registry.platformio.org/libraries/ldab/KXTJ3-1057)
-- [PlatformIO Registry: NimBLE-Arduino](https://registry.platformio.org/libraries/h2zero/NimBLE-Arduino)
-- [PlatformIO Registry: QRCode](https://registry.platformio.org/libraries/ricmoo/QRCode)
-- [PlatformIO Registry: JPEGDEC](https://registry.platformio.org/libraries/bitbank2/JPEGDEC)
-- [PlatformIO Registry: SdFat](https://registry.platformio.org/libraries/greiman/SdFat)
-- [GxEPD2 Git-Repository](https://github.com/smarthomeagentur/GxEPD2)
-- [SerialFlash Git-Repository](https://github.com/smarthomeagentur/SerialFlash)
-
-## Verwalteter HTTPS-Build
-
-Für das 13,3-Zoll-Panel wählt `pio run -e epd13-managed` den verwalteten Bild- und Einstellungsabruf. Für das 7-Zoll-Modell heißt die Umgebung `epd7-managed`. Die Umgebungsvariable `PANEL_TRUST_CONFIG` muss auf eine Headerdatei mit genau einem DNS-Namen, dem HTTPS-Port und dem öffentlichen PEM-Zertifikat der vertrauenswürdigen Stamm-CA zeigen. Beispiel für den Aufbau der Datei:
+| `PANEL_TRUST_CONFIG` | Für beide verwalteten Umgebungen erforderlich. Die Datei legt den DNS-Namen `panelHost`, die HTTPS-Portnummer `panelPort` und das öffentliche PEM-Zertifikat der Stammzertifizierungsstelle in `panelRoot` fest. |
+| `PANEL_EMERGENCY_CONFIG` | Aktiviert bei Bedarf den BLE-Notfalldienst. Die Datei enthält den öffentlichen P-256-Schlüssel der Freigabestelle im DER-kodierten Format `SubjectPublicKeyInfo` als `static constexpr unsigned char emergencyIssuerPublic[]`. |
+| `PANEL_FIXED_IMAGE_CONFIG` | Optional für Einzeltests mit dem gemeinsamen BMP. Ein eingerichtetes epd13 verwendet auch bei gesetztem Profil seinen persönlichen Bildpfad. Die QR-Rückkehr zum eingerichteten Pfad funktioniert auch ohne dieses Zusatzprofil. Das mitgelieferte Profil enthält die Bild-URL, das öffentliche Serverzertifikat und dessen SHA-256-Fingerabdruck. [Hallenprofil](profiles/eyellowboard_image.h) |
+
+Die Datei mit dem Vertrauensprofil hat folgenden Aufbau. DNS-Namen, Portnummer und vollständiges PEM-Zertifikat der eingesetzten Stammzertifizierungsstelle eintragen.
 
 ```cpp
 static constexpr char panelHost[] = "panel.example.org";
@@ -552,24 +136,82 @@ static constexpr char panelRoot[] = R"PEM(-----BEGIN CERTIFICATE-----
 )PEM";
 ```
 
-Beide URLs müssen dieselbe konfigurierte HTTPS-Origin einschließlich eines vom Standard abweichenden Ports verwenden. Weiterleitungen dürfen innerhalb dieser Origin bleiben. Der Client prüft die Gültigkeitszeiträume der CA und der vom Server gelieferten Kette. Dafür braucht das Gerät vor dem Abruf eine vertrauenswürdige UTC-Zeit. Der erste TLS-Laborlauf setzte sie über USB in der temporären Prüffirmware. In den verwalteten Builds kann Panel Studio die UTC-Zeit über den physisch geschützten Werkstattport übertragen. Nach vollständigem Spannungsverlust ist erneut eine Zeitbestätigung erforderlich. Die Instituts-CA und eine autonome Zeitversorgung nach einem Kaltstart sind noch offen.
+Für das **Hallenpanel unter Linux und macOS** in den ersten beiden Zeilen die tatsächlichen Pfade zum Vertrauensprofil und zur Datei mit dem öffentlichen Freigabeschlüssel einsetzen. Die Variablen bleiben für eine spätere Übertragung im selben Terminal gesetzt.
 
-### Four-window epd13 workshop trial
+```bash
+export PANEL_TRUST_CONFIG="/pfad/zum/vertrauensprofil.h"
+export PANEL_EMERGENCY_CONFIG="/pfad/zum/freigabeschluessel.h"
+export PANEL_FIXED_IMAGE_CONFIG="$PWD/profiles/eyellowboard_image.h"
+desktop/.venv/bin/python -m platformio run -e epd13-managed
+```
 
-`pio run -e epd13-quarter-trial` builds a one-shot comparison for a panel containing a completed reference picture and a known test picture in the other slot. Both slots must have the correct epd13 raster. With USB connected and the regular picture visible, send `TRIAL QUARTERS` and wait for its acknowledgement before removing USB. The trial waits up to 90 seconds for disconnection, checks the existing battery cutoff at each quarter and drives four successive 600 × 800 stream windows. Each window corresponds to 800 × 600 pixels on the physical landscape panel.
+Für eine Firmware mit reinem Verwaltungsabruf nur `PANEL_TRUST_CONFIG` in Umgebung und `.env` konfigurieren. Unter Windows die benötigten Variablen in PowerShell setzen, beispielsweise mit `$env:PANEL_TRUST_CONFIG = 'C:\Pfad\vertrauensprofil.h'`. Die Pfade zu den optionalen Dateien bei Bedarf genauso angeben. Anschließend die Firmware im selben Fenster erstellen.
 
-The regular image slot and network validator remain the reference for recovery. A pending full redraw is persisted before the first quarter. Each completed quarter records its duration and sampled minimum voltage. Read `quarterTrial` from `DIAG` after reconnection, then use `RUN` with USB power to restore the reference picture. A failed attempt also leaves the redraw pending. The quarter command is available only in this workshop build. An external battery-current measurement is needed to compare peak current or energy.
+```powershell
+.\desktop\.venv\Scripts\python.exe -m platformio run -e epd13-managed
+```
 
+Für Bild- und Einstellungsabrufe über den Verwaltungsdienst müssen Rechnername und Portnummer mit der vorgegebenen HTTPS-Adresse übereinstimmen. Das Pi-Profil prüft bei jedem Verbindungsaufbau zusätzlich den SHA-256-Fingerabdruck des Serverzertifikats und benötigt für diese Abrufe keine Panelzeit. Profile mit einer allgemeinen Stamm-CA verwenden die Werkstattzeit für die Prüfung der Zertifikatslaufzeiten. Für den festen Bildabruf im Panel-WLAN verwendet das Panel die Adresse `https://192.168.50.1:8443/` und das Zertifikat aus dem Hallenprofil. Bei einem Zertifikatswechsel das Profil aktualisieren und die Firmware neu erstellen. Für die lokale Rückkehr zum Bildserver wird ein neu am Bildschirm angezeigter Code benötigt. [HTTPS-Verbindung der Firmware](src/panel_https.h) · [Werkstatt in Panel Studio](desktop/README.md#werkstatt)
 
-Regular epd13 and epd13-managed builds from 0.1.0i include automatic four-window updates for verified HTTP images on battery. Build with the normal environment and submit a changed image through the publisher. The serial diagnostic fields `render.quartersPending`, `render.quartersCompleted` and `render.usbCleanupDue` report progress and the pending USB full refresh.
+PlatformIO erzeugt die Datei `.pio/build/epd13-managed/firmware.bin`. Die zusätzlichen Prüfungen von Panel Studio entfallen beim direkten Aufruf. Für eine beauftragte USB-Übertragung das Gerät zuerst in den ROM-Bootloader versetzen. Unter Linux im selben Terminal erneut `epd13-managed` angeben, damit auch die Profilpfade weiterhin gesetzt sind. Im Beispiel den tatsächlichen Anschluss einsetzen.
 
+```bash
+desktop/.venv/bin/python -m platformio run -e epd13-managed -t upload --upload-port /dev/ttyUSB0
+```
 
-### Verwalteter BLE-Notfalldienst
+Beim Aufruf von `upload` übersetzt PlatformIO geänderte Bestandteile bei Bedarf erneut und verwendet die eingestellte Übertragungsrate `upload_speed = 921600`. Deshalb werden die Profilpfade auch dann benötigt, wenn bereits eine `firmware.bin` vorliegt.
 
-Zusätzlich zu `PANEL_TRUST_CONFIG` kann ein verwalteter Build über `PANEL_EMERGENCY_CONFIG` eine Headerdatei mit dem öffentlichen P-256-Schlüssel der Freigabestelle erhalten. Die Datei definiert `static constexpr unsigned char emergencyIssuerPublic[]` mit dem DER-kodierten SubjectPublicKeyInfo. Ohne diesen Schlüssel enthält der verwaltete Build keinen BLE-Notfalldienst. Das Panel identifiziert sein Inventaretikett über den individuellen HTTP-Benutzernamen und seine Hardware über die ausgelesene Gerätekennung. Panel Studio überträgt die Werkstattzeit nach einem Kaltstart.
+## Vier-Fenster-Versuch in der Werkstatt
 
-Der Dienst prüft die Signatur der Freigabestelle, Panel-ID, Hardwarekennung, Gültigkeit und Sperrstand. Das Handy signiert für jede Verbindung eine neue Panel-Challenge zusammen mit Freigabehash, Aktion, Dateilänge und Bildhash. Bild und Rückkehr zum Server erfordern jeweils eine eigene Signatur. Die Übertragung schreibt zunächst in den Empfangsslot. Der aktivierte Slot wechselt erst nach vollständigem Empfang, SHA-256-Rücklesen und Formatprüfung. Eine als `emergency:` gespeicherte Fassung übersteht den regulären Bildabruf bis zur signierten Ablösung. Beim Kontakt mit dem verwalteten Einstellungsdienst übernimmt das Panel einen höheren Sperrstand.
+Die reguläre Firmware für `epd13` und `epd13-managed` kann ein geändertes und geprüftes HTTP-Bild im Batteriebetrieb automatisch segmentweise aktualisieren. Der erste Ansteuerzyklus erfasst auf jedem Controller ein Fenster von 16 × 2 Pixeln. Danach folgen vier bündig aneinanderstoßende Bildviertel von je 600 × 800 Rasterpixeln. Dafür müssen unter anderem ein Referenzbild und ein zweiter Speicherplatz für das Bild vorhanden sein. [Fenstergeometrie und Wiederaufnahme](IMAGE_UPDATE_BASELINE.md#battery-window-correction)
 
-### Fester Bildabruf am Hallenpanel
+Für den manuell ausgelösten Vergleich die Firmware in der Versuchsumgebung erstellen.
 
-Beim Build von `epd13-managed` mit BLE-Dienst zusätzlich `PANEL_FIXED_IMAGE_CONFIG` auf den absoluten Pfad von `profiles/eyellowboard_image.h` setzen. Das Profil enthält das öffentliche Tomcat-Zertifikat und seinen SHA-256-Fingerabdruck. Ein Zertifikatswechsel erfordert ein aktualisiertes Panelprofil. Der Bildabruf verwendet im Panel-WLAN `https://192.168.50.1:8443/`. Jede lokale Rückkehr benötigt einen frischen Displaycode.
+```bash
+desktop/.venv/bin/python -m platformio run -e epd13-quarter-trial
+```
+
+Für den Versuch müssen beide Bildspeicher des Panels Bilder im Raster der Variante `epd13` (1200 × 1600 Pixel) enthalten. Bei sichtbarem Referenzbild und angeschlossenem USB-Kabel `TRIAL QUARTERS` senden, die Bestätigung abwarten und das Kabel innerhalb von 90 Sekunden abziehen. Das fertige Schild vor dem Wiederanschließen fotografieren. Den Weißton des ersten Viertels und Haarlinien an den beiden Segmentgrenzen prüfen. Anschließend mit `DIAG` unter `quarterTrial` die Dauer und die niedrigste gemessene Spannung der vier großen Fenster auslesen. Das Renderjournal erfasst auch den Vorlauf in der Gesamtdauer. Mit `RUN` bei angeschlossener USB-Versorgung das Referenzbild wiederherstellen. [Serielle Konsole](USB_CONSOLE.md) · [Versuch und Messergebnisse](IMAGE_UPDATE_BASELINE.md)
+
+## Speicherbereiche und Zertifikate
+
+**Vor einem Wechsel von der Cloud-Firmware die gerätespezifischen Zertifikate sichern.** Dazu in der Weboberfläche USB wählen und unter **Firmware → Weitere Optionen → Zertifikate sichern (SPIFFS)** die Sicherungskopie speichern. Die Zertifikate liegen in `spiffs` ab Adresse `0x3B0000` in einem Bereich von `0x40000` Byte. Wer den gesamten Flashspeicher löscht oder ein Dateisystemabbild in diesen Bereich schreibt, gefährdet die Zertifikate. [Geräteanleitung](README.md#certificates) · [Zertifikatsicherung beim Originalprojekt](https://github.com/paperlesspaper/paperlesspaper-firmware-offline#certificates)
+
+Panel Studio und `build.ps1 -Upload` schreiben mit esptool in vier Speicherbereiche. Für jeden Bereich prüfen sie, ob esptool die Prüfsumme der übertragenen Daten bestätigt.
+
+| Startadresse | Datei | Zweck |
+| --- | --- | --- |
+| `0x0000` | `bootloader.bin` | Startprogramm des ESP32-C6 |
+| `0x8000` | `partitions.bin` | Partitionstabelle |
+| `0xE000` | `boot_app0.bin` aus der Arduino-Umgebung | Legt `app0` als Startpartition fest |
+| `0x10000` | `firmware.bin` | Anwendung in `app0`, maximal `0x1D0000` Byte |
+
+**Startprogramm aufrufen.** Panel Studio und das PowerShell-Skript senden bei Bedarf den seriellen Befehl `B`, damit das Gerät in den ROM-Bootloader wechselt. Schläft das Panel, nach dem Hinweis einmal die große Rücksetztaste drücken. Für den manuellen Wechsel die kleine Starttaste unter der Holzabdeckung gedrückt halten, die große Rücksetztaste kurz drücken und dann die kleine Taste loslassen. Auf der Python-Kommandozeile anschließend `--manual-bootloader`, im PowerShell-Skript `-NoAutoBootloader` verwenden. Startet die Firmware nach der Übertragung nicht, die große Rücksetztaste kurz drücken. [Tasten am Gerät](README.md#buttons)
+
+**Eigene Firmware über die Weboberfläche übertragen.** Unter **Firmware** den Übertragungsweg USB oder Bluetooth wählen. Für Bluetooth das Panel in den Einrichtungsmodus versetzen und verbinden. Unter **Weitere Optionen → Eigene Firmware → Datei wählen** die `firmware.bin` aus dem Ausgabeverzeichnis der gewünschten Umgebung auswählen. Die Weboberfläche überträgt diese Anwendungsdatei. Für die vollständige USB-Übertragung mit Panel Studio oder dem PowerShell-Skript werden alle vier Dateien aus der Tabelle verwendet. [Weboberfläche](README.md#web-ui)
+
+## Prüfungen, Protokolle und Fehlerbehebung
+
+Bei Panel Studio bestätigt der Rückgabewert 0, dass der gewählte Vorgang erfolgreich war. Der Befehl `verify` prüft unter anderem die Kopfdaten der ESP32-C6-Firmware, die Prüfsummen, die Partitionsaufteilung und die Speichergrenzen. Die SHA-256-Prüfsumme im Protokoll kennzeichnet die genaue Datei. Das PowerShell-Skript prüft die erzeugte Anwendungsdatei und protokolliert zusätzlich die verwendeten Paketversionen. Dateigröße, freier Partitionsplatz und Prüfsumme stehen im Protokoll des jeweiligen Laufs.
+
+| Meldung oder Rückgabewert | Nächster Schritt |
+| --- | --- |
+| 2 – Voraussetzungen oder Konfiguration prüfen | Die erste Fehlermeldung lesen. Fehlt `littlefs` oder ist `fatfs` inkompatibel, die [benötigten Pakete](desktop/requirements.txt) mit dem Python-Interpreter aus `desktop/.venv` installieren. |
+| Beim Erstellen der verwalteten Firmware fehlt eine Deklarationsdatei | Die gesetzten Profilpfade im aufrufenden Terminal prüfen. |
+| 3 – Firmware konnte nicht erstellt werden | Die erste PlatformIO-Fehlermeldung im Protokoll lesen. Die Meldung `Warning: .env file not found.` weist auf die fehlende optionale Datei `.env` hin. Bei `Review refresh commands in updated …` die geänderten Befehle zur Bildschirmaktualisierung im GxEPD2-Treiber mit den bereits geprüften Befehlen vergleichen. [Treiberprüfung](tools/guard_display_driver.py) |
+| 4 – Prüfung der Firmwaredateien fehlgeschlagen | Gewählte Umgebung und Ausgabepfad prüfen, anschließend die Firmware neu erstellen. Bei `epd13-managed` prüft `firmware_cli verify` auch das Startprogramm, die Partitionstabelle und die Daten zur Auswahl der Startpartition. |
+| 5 – Anschluss fehlt oder ist belegt | USB-Datenkabel und Anschlussbelegung prüfen. Erkennt Windows den CP2102N im Geräte-Manager nicht, den CP210x-Treiber installieren. Unter Linux die Gruppe der Gerätedatei prüfen (häufig `dialout`, unter Arch `uucp`). Nach einer Gruppenänderung neu anmelden. |
+| 6 – Übertragung fehlgeschlagen | Übertragungsprotokoll, Kabel und Baudrate prüfen. Vor einem neuen Versuch kontrollieren, ob das richtige Gerät angeschlossen und der ROM-Bootloader aktiv ist. |
+| 7 – Startprogramm antwortet nicht | Den manuellen Wechsel mit der kleinen Starttaste und der großen Rücksetztaste wie oben beschrieben durchführen. Anschließend die Übertragung erneut starten. |
+
+Die Rückgabewerte 2 bis 7 gelten für das Python-Kommandozeilenprogramm und das PowerShell-Skript. PlatformIO verwendet bei direkten Aufrufen eigene Rückgabewerte. Das Python-Programm schreibt sein Protokoll nach `.pio/logs/panel-studio-*.log` und meldet einen Abbruch durch den Benutzer mit 130. Das PowerShell-Skript schreibt nach `.pio/logs/build-epd13-managed-*.log`, behält standardmäßig 20 Protokolldateien (`-KeepLogs`) und meldet unerwartete Skriptfehler mit dem Wert 1.
+
+Nach dem Erstellen der Standardfirmware für `epd13-managed` lassen sich mit einem C++17-Compiler drei Prüfungen auf dem Entwicklungsrechner ausführen. Sie prüfen die seriellen Befehle, die Darstellung in Teilfenstern und die Reaktion auf Änderungen der Stromversorgung.
+
+```bash
+desktop/.venv/bin/python tests/run_serial_console_host.py
+desktop/.venv/bin/python tests/run_partial_overlay_host.py
+desktop/.venv/bin/python tests/run_refresh_power_host.py
+```
+
+Die automatische Projektprüfung erstellt unter Windows, Ubuntu und macOS auf Intel-Rechnern die Firmware für `epd13-managed` mit einem isolierten CI-Vertrauensprofil und dem Kommandozeilenprogramm von Panel Studio und für `epd7` direkt mit PlatformIO. Sie prüft außerdem auf dem Entwicklungsrechner die seriellen Befehle und die Darstellung der Texteinblendungen. USB-Übertragungen und das sichtbare Ergebnis lassen sich am Gerät prüfen. [Ablauf der automatischen Prüfungen](.github/workflows/ci.yml)

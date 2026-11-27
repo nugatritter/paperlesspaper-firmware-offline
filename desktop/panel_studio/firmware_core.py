@@ -9,7 +9,8 @@ import re
 import struct
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
-ENVIRONMENT = "epd13"
+ENVIRONMENT = "epd13-managed"
+BUILD_DIRECTORY = Path(".pio/build") / ENVIRONMENT
 APP_CAPACITY = 0x1D0000
 UPLOAD_SPEEDS = (115200, 230400, 460800, 921600, 1500000, 2000000)
 PARTITIONS = (
@@ -147,7 +148,7 @@ def prepare_images(build_directory: Path, ota_path: Path, expected_sha256: str =
                 raise WorkflowError(f"{name} ist zu groß.")
             data = path.read_bytes()
         except OSError as error:
-            raise WorkflowError(f"{name} fehlt oder ist nicht lesbar: {path}. Zuerst epd13 bauen.") from error
+            raise WorkflowError(f"{name} fehlt oder ist nicht lesbar: {path}. Zuerst {ENVIRONMENT} bauen.") from error
         if name in {"firmware.bin", "bootloader.bin"}:
             validate_image(data, app=name == "firmware.bin")
         elif name == "partitions.bin":
@@ -190,7 +191,7 @@ def flash_arguments(port: str, baud: int, staged: list[tuple[int, Path, str]]) -
 
 
 def image_summary(project: Path = PROJECT_ROOT) -> dict:
-    path = project / ".pio/build/epd13/firmware.bin"
+    path = project / BUILD_DIRECTORY / "firmware.bin"
     if not path.is_file():
         return {"path": str(path), "error": "Noch kein Image vorhanden. Zuerst die Firmware bauen."}
     size = path.stat().st_size

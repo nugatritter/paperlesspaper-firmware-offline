@@ -4,7 +4,7 @@ Local extension: [USB diagnostics and configuration console](USB_CONSOLE.md)
 (`DIAG`, `CONFIG GET`, `CONFIG SET`, 115200 baud).
 
 Desktop application: [eYellowBoard Panel Studio](desktop/README.md) — Python/Qt GUI
-for USB diagnostics, settings, logs, and the existing epd13 build/flash workflow.
+for USB diagnostics, settings, logs, and the epd13-managed build/flash workflow.
 On Windows, launch `desktop/start.cmd`.
 
 Offline-first firmware for the paperlesspaper E-Paper frames (ESP32-C6, Spectra 6, 7.3" and 13.3").
@@ -198,7 +198,8 @@ Backup and restore need a USB cable. The wooden cover can stay on: if needed, th
 git clone https://github.com/paperlesspaper/paperlesspaper-firmware-offline.git
 cd paperlesspaper-firmware-offline
 pio run -e epd7 -t upload     # 7.3" display
-pio run -e epd13 -t upload    # 13.3" display
+pio run -e epd13-managed -t upload  # managed 13.3" display (requires trust profile)
+pio run -e epd13 -t upload          # explicit legacy offline build
 ```
 
 Put the frame into bootloader mode before uploading (see [Buttons](#buttons)). You can also flash `.pio/build/<env>/firmware.bin` in the Web UI (**Firmware → Eigene Firmware**).

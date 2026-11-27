@@ -229,12 +229,16 @@ class ProtocolTests(unittest.TestCase):
     def test_image_summary_rejects_wrong_chip_and_oversize(self):
         with tempfile.TemporaryDirectory() as directory:
             project = Path(directory)
-            artifact = project / ".pio/build/epd13/firmware.bin"
+            artifact = project / ".pio/build/epd13-managed/firmware.bin"
             artifact.parent.mkdir(parents=True)
             data = bytearray(65536)
             data[0] = 0xE9
             struct.pack_into("<H", data, 12, 13)
             struct.pack_into("<I", data, 32, 0xABCD5432)
+            legacy_artifact = project / ".pio/build/epd13/firmware.bin"
+            legacy_artifact.parent.mkdir(parents=True)
+            legacy_artifact.write_bytes(data)
+            self.assertIn("error", image_summary(project))
             artifact.write_bytes(data)
             self.assertNotIn("error", image_summary(project))
             data[12] = 0

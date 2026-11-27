@@ -6,9 +6,9 @@ import subprocess
 import sys
 
 project = Path(__file__).resolve().parents[1]
-json_directory = project / ".pio/libdeps/epd13/ArduinoJson/src"
+json_directory = project / ".pio/libdeps/epd13-managed/ArduinoJson/src"
 if not json_directory.is_dir():
-    raise SystemExit("Build epd13 first to install ArduinoJson: pio run -e epd13")
+    raise SystemExit("Build epd13-managed first to install ArduinoJson: pio run -e epd13-managed")
 
 compiler = os.environ.get("CXX") or shutil.which("g++") or shutil.which("clang++") or shutil.which("c++")
 if not compiler:

@@ -61,6 +61,13 @@ static bool validAt(const mbedtls_x509_crt *chain, int64_t now) {
 }
 
 class PanelSecureClient : public WiFiClientSecure {
+   int checkServerFingerprint(const uint8_t (&expected)[32]) {
+      uint8_t fingerprint[32];
+      if (getFingerprintSHA256(fingerprint) && memcmp(fingerprint, expected, sizeof(fingerprint)) == 0) return 1;
+      Serial.println("[TLS] Server certificate fingerprint mismatch");
+      stop();
+      return 0;
+   }
 public:
 #ifdef PANEL_FIXED_IMAGE_CONFIG
    bool fixedImage = false;
@@ -73,13 +80,16 @@ public:
          IPAddress address;
          if (!address.fromString(host) ||
              !WiFiClientSecure::connect(address, port, "eYellowboard", fixedImageRoot, nullptr, nullptr)) return 0;
-         uint8_t fingerprint[32];
-         if (getFingerprintSHA256(fingerprint) && !memcmp(fingerprint, fixedImageFingerprint, sizeof(fingerprint))) return 1;
-         stop();
-         return 0;
+         return checkServerFingerprint(fixedImageFingerprint);
       }
 #endif
       if (strcmp(host, panelHost) != 0 || port != panelPort) return 0;
+#ifdef PANEL_MANAGEMENT_CERT_SHA256
+      // This profile identifies one exact server certificate even after loss of RTC time.
+      setHandshakeTimeout((timeout + 999) / 1000);
+      if (!WiFiClientSecure::connect(PANEL_CONNECT_ADDRESS, port, host, panelRoot, nullptr, nullptr)) return 0;
+      return checkServerFingerprint(PANEL_MANAGEMENT_CERT_SHA256);
+#else
       const time_t clock = time(nullptr);
       if (!hasWorkshopClock(workshopTimeAnchor, clock)) return 0;
       struct tm utc;
@@ -95,7 +105,9 @@ public:
       mbedtls_x509_crt_free(&root);
       if (!trustedTime) return 0;
       setHandshakeTimeout((timeout + 999) / 1000);
-#ifdef PANEL_TLS_LAB_ADDRESS
+#ifdef PANEL_CONNECT_ADDRESS
+      int connected = WiFiClientSecure::connect(PANEL_CONNECT_ADDRESS, port, host, panelRoot, nullptr, nullptr);
+#elif defined(PANEL_TLS_LAB_ADDRESS)
       int connected = WiFiClientSecure::connect(PANEL_TLS_LAB_ADDRESS, port, host, panelRoot, nullptr, nullptr);
 #else
       int connected = WiFiClientSecure::connect(host, port, panelRoot, nullptr, nullptr);
@@ -106,6 +118,7 @@ public:
          return 0;
       }
       return connected;
+#endif
    }
 };
 

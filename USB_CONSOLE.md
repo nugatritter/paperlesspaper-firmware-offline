@@ -205,13 +205,13 @@ Den letzten Befehl ausschließlich mit dafür geeigneten wiederaufladbaren Akkus
 Parser und Konfigurationsvalidierung lassen sich ohne angeschlossenes Gerät prüfen:
 
 ```text
-pio run -e epd13
+pio run -e epd13-managed
 python tests/run_serial_console_host.py
 ```
 
 Unter Windows ersetzt `.\build.ps1` den ersten Befehl. Der Hosttest läuft unter Windows,
 Linux und macOS. Er benötigt einen C++17-Compiler (`g++` oder `clang++`, alternativ über
-`CXX` gesetzt) und die vom epd13-Build installierte ArduinoJson-Bibliothek.
+`CXX` gesetzt) und die vom epd13-managed-Build installierte ArduinoJson-Bibliothek.
 Am Gerät sind anschließend USB-Einstieg/Timeout, Speichern über Neustarts,
 WLAN-Verbindung, beide manuellen Landschaftslagen mit Overlays und die bestehende
 USB-Bootloader-Umschaltung zu prüfen. Die Overlay-Prüfpunkte in
@@ -220,6 +220,6 @@ USB-Bootloader-Umschaltung zu prüfen. Die Overlay-Prüfpunkte in
 
 ## UTC-Zeit im verwalteten Build
 
-`CLOCK SET <Unix-Sekunden>` übernimmt die Uhrzeit des vertrauenswürdigen Werkstattrechners bei anliegender USB-Spannung. Panel Studio führt den Abgleich bei der Einrichtung eines Gerätekontos automatisch aus, wenn die Diagnose `firmware.clockTrusted=false` meldet. Für ein bereits eingerichtetes Gerät gibt es im Werkstattfenster die Aktion **Werkstattzeit über USB übertragen**. Nach dem Abgleich enthält die Diagnose den bestätigten Zustand und `firmware.utcEpoch`.
+`CLOCK SET <Unix-Sekunden>` übernimmt die Uhrzeit des vertrauenswürdigen Werkstattrechners bei anliegender USB-Spannung. Das Pi-Profil meldet `firmware.managedClockRequired=false`. Gerätekonto, Prüfschild und regulärer Bildabruf funktionieren damit auch bei `firmware.clockTrusted=false`. Bei einem zeitabhängigen CA-Profil führt Panel Studio den Abgleich bei Bedarf während der Einrichtung durch. Für ein bereits eingerichtetes Gerät gibt es im Werkstattfenster die Aktion **Werkstattzeit über USB übertragen**. Nach dem Abgleich enthält die Diagnose den bestätigten Zustand und `firmware.utcEpoch`.
 
-Die Zeitbestätigung liegt im RTC-Speicher und übersteht den regulären Tiefschlaf. Nach Verlust der Bestätigung wartet der verwaltete HTTPS-Client auf einen neuen Zeitabgleich, bevor er Anmeldedaten überträgt. Eine rückwärts gerichtete Uhrkorrektur wird abgelehnt. Bis zu drei Sekunden Übertragungslatenz werden quittiert, ohne die Uhr zurückzustellen. Der Werkstattrechner muss die richtige UTC-Zeit haben.
+Die Zeitbestätigung liegt im RTC-Speicher und übersteht den regulären Tiefschlaf. Bei einem zeitabhängigen CA-Profil wartet der HTTPS-Client nach Verlust der Bestätigung auf einen neuen Zeitabgleich, bevor er Anmeldedaten überträgt. Eine rückwärts gerichtete Uhrkorrektur wird abgelehnt. Bis zu drei Sekunden Übertragungslatenz werden quittiert, ohne die Uhr zurückzustellen. Der Werkstattrechner muss die richtige UTC-Zeit haben.

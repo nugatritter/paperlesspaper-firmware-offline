@@ -4,6 +4,7 @@
 
 #include "epaper_display.h"
 #include "render_journal.h"
+#include <SerialFlash.h>
 #include <memory>
 #include <new>
 
@@ -91,7 +92,7 @@ bool waitReady(uint32_t timeoutMs, const char *stage) {
    return true;
 }
 
-bool refreshArmedWindows(SPIClass &spi) {
+bool refreshArmedWindows(SPIClass &spi, bool expectBusyEdge = false) {
    noteRenderStage(RenderStage::Refreshing);
    writeCommand(spi, true, true, 0x04);
    if (!waitReady(10000, "power on"))
@@ -99,6 +100,17 @@ bool refreshArmedWindows(SPIClass &spi) {
    delay(30);
    const uint8_t refreshMode = 0x01;
    writeCommand(spi, true, true, 0x12, &refreshMode, 1);
+   if (expectBusyEdge) {
+      // BUSY may still be high immediately after DRF. Observe acceptance before allowing power-off.
+      const uint32_t start = millis();
+      while (digitalRead(BUSY_PIN) == HIGH) {
+         if (millis() - start >= 60000) {
+            Serial.println("[EPD] Partial refresh timeout: ink update did not start");
+            return false;
+         }
+         renderHeartbeat(nullptr);
+      }
+   }
    if (!waitReady(60000, "ink update"))
       return false;
    display.powerOff();
@@ -249,33 +261,44 @@ bool writeImageErrorRegion13(SPIClass &spi, SerialFlashFile &image, uint32_t ima
    return true;
 }
 
-bool writeImageQuarter13(SPIClass &spi, SerialFlashFile &candidate, uint32_t candidateOffset,
-                         SerialFlashFile &previous, uint32_t previousOffset, bool rotate180, unsigned quarter) {
-   if (quarter >= 4) return false;
-   const int half = quarter % 2;
-   const Region window{half * CONTROLLER_WIDTH, int(quarter / 2) * (PANEL_HEIGHT / 2),
-                       CONTROLLER_WIDTH, PANEL_HEIGHT / 2};
-   const Region companion{(1 - half) * CONTROLLER_WIDTH, window.y, 16, 2};
-   constexpr int stripRows = 16;
-   std::unique_ptr<uint8_t[]> pixels(new (std::nothrow) uint8_t[CONTROLLER_WIDTH * stripRows / 2]);
-   uint8_t companionPixels[16];
-   // The companion shows whichever image is already visible on the other controller.
-   if (!pixels || !readRegion(half ? candidate : previous, half ? candidateOffset : previousOffset,
-                              companion, rotate180, companionPixels)) return false;
-   display.enableQuickRefresh(0, false);
-   display.init(115200);
-   noteRenderStage(RenderStage::Streaming);
-   for (int row = window.y; row < window.y + window.height; row += stripRows) {
-      const Region strip{window.x, row, window.width, stripRows};
-      digitalWrite(CS_EPD_PIN, HIGH);
-      digitalWrite(EPD_CS_S, HIGH);
-      if (!readRegion(candidate, candidateOffset, strip, rotate180, pixels.get())) return false;
-      display.writeImage(pixels.get(), strip.x, strip.y, strip.width, strip.height);
+bool writeBatteryImageStep13(SPIClass &spi, SerialFlashFile &image, uint32_t offset, bool rotate180, int step) {
+   if (step < BATTERY_CONDITIONING_STEP || step >= BATTERY_IMAGE_STEPS) return false;
+
+   constexpr int companionWidth = 16;
+   constexpr int quarterHeight = PANEL_HEIGHT / 2;
+   Region windows[2] = {{CONTROLLER_WIDTH - companionWidth, 0, companionWidth, 2},
+                        {CONTROLLER_WIDTH, 0, companionWidth, 2}};
+   if (step == BATTERY_CONDITIONING_STEP) {
+      // Use the first waveform after wake on two minimum windows before driving a full quarter.
+      display.enableQuickRefresh(0, false);
+      display.init(115200);
    }
-   display.writeImage(companionPixels, companion.x, companion.y, companion.width, companion.height);
-   armRegion(spi, half, window);
-   armRegion(spi, 1 - half, companion);
-   return refreshArmedWindows(spi);
+   else {
+      const int half = step % 2;
+      const int y = (step / 2) * quarterHeight;
+      windows[half] = {half * CONTROLLER_WIDTH, y, CONTROLLER_WIDTH, quarterHeight};
+      windows[1 - half].y = y;
+   }
+
+   constexpr int stripRows = 16;
+   const int bufferWidth = max(windows[0].width, windows[1].width);
+   const int bufferRows = min(stripRows, max(windows[0].height, windows[1].height));
+   std::unique_ptr<uint8_t[]> pixels(new (std::nothrow) uint8_t[bufferWidth * bufferRows / 2]);
+   if (!pixels) return false;
+   noteRenderStage(RenderStage::Streaming);
+   for (const Region &window : windows) {
+      const int bottom = window.y + window.height;
+      for (int y = window.y; y < bottom; y += stripRows) {
+         const Region strip{window.x, y, window.width, min(stripRows, bottom - y)};
+         digitalWrite(CS_EPD_PIN, HIGH);
+         digitalWrite(EPD_CS_S, HIGH);
+         if (!readRegion(image, offset, strip, rotate180, pixels.get())) return false;
+         display.writeImage(pixels.get(), strip.x, strip.y, strip.width, strip.height);
+      }
+   }
+   armRegion(spi, 0, windows[0]);
+   armRegion(spi, 1, windows[1]);
+   return refreshArmedWindows(spi, true);
 }
 
 #endif

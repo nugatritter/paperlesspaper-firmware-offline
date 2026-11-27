@@ -1,13 +1,13 @@
 ﻿#Requires -Version 5.1
 <#
 .SYNOPSIS
-    Baut die paperlesspaper-Offline-Firmware für das 13,3-Zoll-Display (PlatformIO-Umgebung epd13),
+    Baut die paperlesspaper-Offline-Firmware für das 13,3-Zoll-Display (PlatformIO-Umgebung epd13-managed),
     prüft das App-Image und überträgt es nur auf ausdrücklichen Wunsch per USB.
 
 .DESCRIPTION
     Ablauf:
       1. Umgebung prüfen: PowerShell, Projektdateien, PlatformIO, Git, Speicherplatz, Git-Stand.
-      2. Projektkonfiguration prüfen: Umgebung epd13, Build-Flag, Board, Partitionstabelle.
+      2. Projektkonfiguration prüfen: Umgebung epd13-managed, Build-Flag, Board, Partitionstabelle.
       3. Firmware bauen: optional vorher bereinigen, bei Netzwerkfehlern ein zweiter Versuch.
       4. App-Image prüfen: Header, Chip-ID, App-Beschreibung, SHA-256, Größe gegen die
          App-Partition, Aktualität und Gegenprüfung mit esptool.
@@ -16,7 +16,7 @@
          in den ROM-Bootloader schalten und genau die geprüften Dateien direkt mit esptool
          flashen. PlatformIO wird für den Upload nicht erneut gestartet und baut daher nicht neu.
 
-    Jede Ausgabe wird zusätzlich in .pio\logs\build-epd13-<Zeitstempel>.log geschrieben.
+    Jede Ausgabe wird zusätzlich in .pio\logs\build-epd13-managed-<Zeitstempel>.log geschrieben.
     Ohne -Upload greift das Skript nie auf ein Gerät zu. Mit -Upload -WhatIf wird der Port
     geprüft, das Gerät aber weder angesprochen noch beschrieben.
 
@@ -39,7 +39,7 @@
     Serieller Port für den Upload. Standard: COM10.
 
 .PARAMETER Clean
-    Löscht vor dem Build die Build-Ausgabe von epd13. Heruntergeladene Bibliotheken bleiben erhalten.
+    Löscht vor dem Build die Build-Ausgabe von epd13-managed. Heruntergeladene Bibliotheken bleiben erhalten.
 
 .PARAMETER VerifyOnly
     Baut nicht, sondern prüft nur das vorhandene App-Image. Mit -Upload wird dieses Image ohne
@@ -111,7 +111,7 @@ $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
 
 # --- Feste Vorgaben für das 13,3-Zoll-Display ---------------------------------
-$EnvName            = 'epd13'
+$EnvName            = 'epd13-managed'
 $ExpectedFlag       = '-DEPD_TYPE_13INCH'
 $ForbiddenFlag      = '-DEPD_TYPE_7INCH'
 $ExpectedBoard      = 'esp32-c6-devkitm-1'
@@ -163,11 +163,11 @@ $KnownProblems = @(
     [pscustomobject]@{ Phase = 'Build'; Pattern = 'will not fit in region|overflowed by|is greater than maximum allowed'; Hints = @(
         'Die Firmware passt nicht in die App-Partition (app0/app1 laut part.csv). Code oder Bibliotheken verkleinern. Die Partitionstabelle nicht ändern: spiffs mit den Gerätezertifikaten liegt fest bei 0x3B0000.') }
     [pscustomobject]@{ Phase = 'Build'; Pattern = 'fatal error: [^\r\n]*: No such file or directory'; Hints = @(
-        'Eine Header-Datei fehlt. Meist ist eine Bibliothek unvollständig geladen: mit -Clean wiederholen. Hilft das nicht, den Ordner .pio\libdeps\epd13 löschen und neu bauen.') }
+        'Eine Header-Datei fehlt. Meist ist eine Bibliothek unvollständig geladen: mit -Clean wiederholen. Hilft das nicht, den Ordner .pio\libdeps\epd13-managed löschen und neu bauen.') }
     [pscustomobject]@{ Phase = 'Build'; Pattern = 'undefined reference to'; Hints = @(
         'Linkerfehler. Mit -Clean wiederholen. Bleibt der Fehler, fehlt Code oder eine Bibliothek in der Konfiguration.') }
     [pscustomobject]@{ Phase = 'Build'; Pattern = 'UnknownPackageError|PackageException|Could not find the package|MissingPackageManifestError|PackageManifestError'; Hints = @(
-        'Ein PlatformIO-Paket ist nicht auflösbar oder beschädigt. Netzwerk prüfen. Bei beschädigtem Paket den betroffenen Ordner unter %USERPROFILE%\.platformio\packages oder .pio\libdeps\epd13 löschen und neu bauen.') }
+        'Ein PlatformIO-Paket ist nicht auflösbar oder beschädigt. Netzwerk prüfen. Bei beschädigtem Paket den betroffenen Ordner unter %USERPROFILE%\.platformio\packages oder .pio\libdeps\epd13-managed löschen und neu bauen.') }
     [pscustomobject]@{ Phase = 'Upload'; Pattern = 'Failed to connect|No serial data received|Wrong boot mode detected|Timed out waiting for packet|Invalid head of packet'; Hints = @(
         'Das Gerät antwortet nicht als ROM-Bootloader. Kleinen Knopf unter der Holzabdeckung gedrückt halten, großen Reset-Knopf kurz drücken, kleinen Knopf loslassen und den Upload sofort neu starten.',
         'Bei wiederholten Abbrüchen ein anderes USB-Datenkabel verwenden und das Gerät direkt statt über einen USB-Hub anschließen.') }
@@ -1189,7 +1189,7 @@ try {
     elseif ($Upload) { $mode = "bauen, prüfen und auf $Port flashen" }
     else { $mode = 'bauen und prüfen, kein Upload' }
 
-    Write-Log STEP 'paperlesspaper-Firmware für das 13,3-Zoll-Display (PlatformIO-Umgebung epd13)'
+    Write-Log STEP 'paperlesspaper-Firmware für das 13,3-Zoll-Display (PlatformIO-Umgebung epd13-managed)'
     Write-Log INFO "Modus: $mode"
     Write-Log INFO ('Aufruf: build.ps1 {0}' -f $Invocation).TrimEnd()
     Write-Log INFO ('Start: {0:dd.MM.yyyy HH:mm:ss}' -f (Get-Date))

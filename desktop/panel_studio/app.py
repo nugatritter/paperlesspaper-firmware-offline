@@ -7,7 +7,7 @@ import os
 from pathlib import Path
 
 from PySide6.QtCore import QSettings, Qt, QTimer, QUrl
-from PySide6.QtGui import QColor, QCloseEvent, QDesktopServices, QFont, QFontDatabase, QIcon, QPainter, QPalette, QPixmap
+from PySide6.QtGui import QColor, QCloseEvent, QDesktopServices, QFont, QFontDatabase, QIcon, QPalette
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QFileDialog, QFrame, QGridLayout,
     QGroupBox, QHBoxLayout, QLabel, QLineEdit, QMainWindow, QMessageBox,
@@ -15,6 +15,7 @@ from PySide6.QtWidgets import (
 )
 
 from . import __version__
+from .firmware_core import BUILD_DIRECTORY, ENVIRONMENT
 from .firmware import APP_CAPACITY, PROJECT_ROOT, UPLOAD_SPEEDS, FirmwareJob, image_summary
 from .protocol import LABELS, PASSWORD_KEYS, import_config, make_config_command, validate_config
 from .transport import ConsoleController, available_ports
@@ -76,21 +77,6 @@ PAGE_INFO = [
 ]
 
 
-def app_icon() -> QIcon:
-    pixmap = QPixmap(64, 64)
-    pixmap.fill(Qt.GlobalColor.transparent)
-    painter = QPainter(pixmap)
-    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-    painter.setBrush(Qt.GlobalColor.darkCyan)
-    painter.setPen(Qt.PenStyle.NoPen)
-    painter.drawRoundedRect(0, 0, 64, 64, 12, 12)
-    painter.setPen(Qt.GlobalColor.yellow)
-    painter.setFont(QFont("Segoe UI", 35, QFont.Weight.Bold))
-    painter.drawText(pixmap.rect(), Qt.AlignmentFlag.AlignCenter, "e")
-    painter.end()
-    return QIcon(pixmap)
-
-
 class MainWindow(QMainWindow):
     def __init__(self, *, demo=False, preferences=None, controller=None, firmware_job=None):
         super().__init__()
@@ -101,7 +87,6 @@ class MainWindow(QMainWindow):
         self.force_reload = False
         self.flash_port = ""
         self.setWindowTitle("eYellowBoard · Panel Studio")
-        self.setWindowIcon(app_icon())
         self.setMinimumSize(1060, 720)
         self.resize(1320, 900)
         root = QWidget()
@@ -166,7 +151,10 @@ class MainWindow(QMainWindow):
         self.pages.addWidget(self.config)
         self.pages.addWidget(self._firmware_page())
         self.pages.addWidget(self._console_page())
-        self.workshop = Workshop(self.controller, self.demo)
+        self.workshop = Workshop(self.controller, self.demo, self.preferences)
+        self.workshop.port_choice.setModel(self.ports.model())
+        self.workshop.scan_requested.connect(self.scan_ports)
+        self.workshop.connect_requested.connect(self.connect_workshop_port)
         self.pages.addWidget(self.workshop)
         body.addWidget(self.pages, 1)
         footer = QHBoxLayout()
@@ -233,7 +221,7 @@ class MainWindow(QMainWindow):
         page = QWidget()
         layout = QVBoxLayout(page)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.addWidget(label("Ziel: epd13 · ESP32-C6 · 13,3 Zoll", "caption"))
+        layout.addWidget(label(f"Ziel: {ENVIRONMENT} · ESP32-C6 · 13,3 Zoll", "caption"))
         box = QGroupBox("Aktuelles Projekt-Image")
         info = QVBoxLayout(box)
         self.image_label = label("", "", True)
@@ -267,8 +255,7 @@ class MainWindow(QMainWindow):
         self.build_button = button("1  Firmware bauen", lambda: self.start_firmware("build"))
         self.verify_button = button("2  Image prüfen", lambda: self.start_firmware("verify"))
         self.flash_button = button("3  Auf Panel flashen", lambda: self.start_firmware("flash"), True)
-        self.artifact_button = button("Datei aktualisieren", self.refresh_artifact)
-        for item in (self.build_button, self.verify_button, self.flash_button, self.artifact_button):
+        for item in (self.build_button, self.verify_button, self.flash_button):
             actions.addWidget(item)
         actions.addStretch()
         layout.addLayout(actions)
@@ -322,6 +309,8 @@ class MainWindow(QMainWindow):
             self.ports.setEditText(current)
         elif not ports:
             self.ports.setEditText("COM10" if os.name == "nt" else "")
+        if hasattr(self, "workshop"):
+            self.workshop.port_choice.setCurrentIndex(self.ports.currentIndex())
         if hasattr(self, "flash_button"):
             self.update_controls()
 
@@ -331,6 +320,16 @@ class MainWindow(QMainWindow):
         return QMessageBox.question(self, "Ungespeicherte Änderungen", f"{action}\n\nUngespeicherte Änderungen verwerfen?",
                                     QMessageBox.StandardButton.Discard | QMessageBox.StandardButton.Cancel,
                                     QMessageBox.StandardButton.Cancel) == QMessageBox.StandardButton.Discard
+
+    def connect_workshop_port(self, port):
+        if self.controller.worker is not None or self.firmware_job.active or self.demo:
+            return
+        index = self.ports.findData(port)
+        if not port or index < 0:
+            self.workshop.result.setText("USB-Datenkabel anschließen und „Ports suchen“ wählen.")
+            return
+        self.ports.setCurrentIndex(index)
+        self.toggle_connection()
 
     def toggle_connection(self):
         if self.controller.worker is not None:
@@ -377,12 +376,12 @@ class MainWindow(QMainWindow):
             item.setEnabled(ready)
         can_build = not busy_job and not self.demo
         self.build_button.setEnabled(can_build)
-        artifact_exists = (PROJECT_ROOT / ".pio/build/epd13/firmware.bin").is_file()
+        artifact_exists = (PROJECT_ROOT / BUILD_DIRECTORY / "firmware.bin").is_file()
         self.verify_button.setEnabled(can_build and artifact_exists)
         is_wrong_panel = self.dashboard.snapshot.get("display", {}).get("physicalWidth") == 800
         self.flash_button.setEnabled(can_build and artifact_exists and bool(self.selected_port()) and not is_wrong_panel)
         self.flash_button.setToolTip("Dieser Firmwareablauf ist ausschließlich für epd13." if is_wrong_panel else "Prüft und überträgt das vorhandene Projekt-Image mit esptool.")
-        for item in (self.upload_speed, self.manual_boot, self.reconnect, self.artifact_button):
+        for item in (self.upload_speed, self.manual_boot, self.reconnect):
             item.setEnabled(not busy_job)
 
     def send(self, command: str):
@@ -547,7 +546,7 @@ class MainWindow(QMainWindow):
             if self.config.dirty or self.controller.pending or self.controller.wifi_wait:
                 self.show_problem("Vor dem Flashen offene Befehle abschließen und Formularänderungen speichern oder verwerfen.")
                 return
-            if not self.confirm("Firmware auf Panel flashen", f"Ziel: {port} · 13,3-Zoll-Panel (epd13)\n"
+            if not self.confirm("Firmware auf Panel flashen", f"Ziel: {port} · 13,3-Zoll-Panel ({ENVIRONMENT})\n"
                                 f"Image: {self.artifact['path']}\nSHA-256: {self.artifact['sha256']}\n\n"
                                 "Das vorhandene Image wird geprüft und übertragen. Ist dies das gewünschte Zielgerät?"):
                 return
@@ -603,6 +602,7 @@ class MainWindow(QMainWindow):
             event.ignore()
             return
         if not self.demo:
+            self.workshop.remember_panel()
             self.preferences.setValue("port", self.selected_port())
             self.preferences.setValue("uploadBaud", self.upload_speed.currentData())
         event.accept()
@@ -659,6 +659,7 @@ def create_application() -> QApplication:
         palette.setColor(QPalette.ColorGroup.Disabled, role, QColor("#70858e"))
     application.setPalette(palette)
     assets = Path(__file__).resolve().parent / "assets"
+    application.setWindowIcon(QIcon(str(assets / "favicon.png")))
     application.setStyleSheet(STYLE.replace("__DOWN_ARROW__", (assets / "down.svg").as_posix())
                               .replace("__UP_ARROW__", (assets / "up.svg").as_posix()))
     application.setFont(QFont("Segoe UI", 10))

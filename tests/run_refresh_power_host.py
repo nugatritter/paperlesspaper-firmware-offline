@@ -5,10 +5,10 @@ import shutil
 import subprocess
 
 project = Path(__file__).resolve().parents[1]
-drivers = project / ".pio/build/epd13/usb-guarded"
+drivers = project / ".pio/build/epd13-managed/usb-guarded"
 compiler = os.environ.get("CXX") or shutil.which("c++")
 if not compiler or not drivers.is_dir():
-    raise SystemExit("Build epd13 first and install a host C++ compiler.")
+    raise SystemExit("Build epd13-managed first and install a host C++ compiler.")
 
 
 def function(source, signature):

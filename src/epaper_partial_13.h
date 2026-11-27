@@ -2,10 +2,14 @@
 
 #ifdef EPD_TYPE_13INCH
 
-#include <Arduino.h>
-#include <Adafruit_GFX.h>
-#include <SPI.h>
-#include <SerialFlash.h>
+#include <stdint.h>
+
+class GFXcanvas1;
+class SPIClass;
+class SerialFlashFile;
+
+constexpr int BATTERY_CONDITIONING_STEP = -1;
+constexpr int BATTERY_IMAGE_STEPS = 4;
 
 bool padImageErrorBackground13(GFXcanvas1 &textMask, GFXcanvas1 &backgroundMask);
 
@@ -17,7 +21,6 @@ bool writeImageErrorRegion13(SPIClass &spi, SerialFlashFile &image, uint32_t ima
                             GFXcanvas1 &textMask, GFXcanvas1 &backgroundMask,
                             int maskLeft, int maskTop, bool rotate180, bool doRefresh, bool showOverlay, bool blankBacking = false);
 
-bool writeImageQuarter13(SPIClass &spi, SerialFlashFile &candidate, uint32_t candidateOffset,
-                         SerialFlashFile &previous, uint32_t previousOffset, bool rotate180, unsigned quarter);
+bool writeBatteryImageStep13(SPIClass &spi, SerialFlashFile &image, uint32_t offset, bool rotate180, int step);
 
 #endif

@@ -100,19 +100,24 @@ int showUsbPowerOverlay(const String &) { warningCalls++; return performRender()
 uint8_t displayContent() { return EEPROM.read(EEPROM_DISPLAY_CONTENT_ADR); }
 bool newImageNeedsRender() { return EEPROM.read(PENDING_IMAGE_ADDRESS) == PENDING_IMAGE_MARKER; }
 
-std::vector<unsigned> attemptedWindows;
-int cutDuringWindow = -1;
-bool renderStoredQuarter(unsigned quarter) {
-   attemptedWindows.push_back(quarter);
-   if (int(quarter) == cutDuringWindow) throw PowerCut{};
-   return performRender() == 0;
+std::vector<int> attemptedWindows;
+int cutDuringWindow = -2;
+int failCheckpointAfterStep = -2;
+int dischargeAfterStep = -2;
+bool renderStoredBatteryStep(int step) {
+   attemptedWindows.push_back(step);
+   if (step == cutDuringWindow) throw PowerCut{};
+   const bool ok = performRender() == 0;
+   if (step == dischargeAfterStep) batteryMv = 0;
+   if (step == failCheckpointAfterStep) EEPROM.failCommit = true;
+   return ok;
 }
 
 // PRODUCTION_SOURCE
 
 void reset(uint8_t presentation = DISPLAY_ERROR_OVERLAY) {
    attemptedWindows.clear();
-   cutDuringWindow = -1;
+   cutDuringWindow = dischargeAfterStep = failCheckpointAfterStep = -2;
    usbPower = hasBacking = true;
    warningCalls = 0;
    EEPROM = {};
@@ -194,7 +199,7 @@ int main() {
    checkCalls(true);
 
 #ifdef EPD_TYPE_13INCH
-   for (int cut = 0; cut < 4; ++cut) {
+   for (int cut = BATTERY_CONDITIONING_STEP; cut < BATTERY_IMAGE_STEPS; ++cut) {
       reset(DISPLAY_PICTURE);
       usbPower = false;
       EEPROM.write(PENDING_IMAGE_ADDRESS, PENDING_IMAGE_MARKER);
@@ -203,11 +208,13 @@ int main() {
       try { showStoredImage("slot"); assert(false); } catch (const PowerCut &) {}
       reboot();
       assert(quartersPending() && !quarterCleanupDue());
-      assert(EEPROM.read(QUARTER_PROGRESS_ADDRESS) == QUARTER_START + cut);
+      assert(EEPROM.read(QUARTER_PROGRESS_ADDRESS) == QUARTER_START + std::max(0, cut));
       attemptedWindows.clear();
-      cutDuringWindow = -1;
+      cutDuringWindow = -2;
       assert(showStoredImage("slot") == 0 && fullCalls == 0);
-      assert(attemptedWindows.size() == unsigned(4 - cut) && attemptedWindows.front() == unsigned(cut));
+      std::vector<int> expected{BATTERY_CONDITIONING_STEP};
+      for (int step = std::max(0, cut); step < BATTERY_IMAGE_STEPS; ++step) expected.push_back(step);
+      assert(attemptedWindows == expected);
       assert(!newImageNeedsRender() && !quartersPending() && quarterCleanupDue());
       reboot();
       assert(quarterCleanupDue() && !renderPending);
@@ -215,6 +222,32 @@ int main() {
       assert(showStoredImage("slot", true) == 0 && fullCalls == 1 && partialCalls == 0);
       assert(!quarterCleanupDue());
    }
+   for (bool loseBattery : {false, true}) {
+      const int lastQuarter = BATTERY_IMAGE_STEPS - 1;
+      reset(DISPLAY_PICTURE);
+      usbPower = false;
+      EEPROM.write(PENDING_IMAGE_ADDRESS, PENDING_IMAGE_MARKER);
+      EEPROM.write(QUARTER_PROGRESS_ADDRESS, QUARTER_START + lastQuarter);
+      if (loseBattery) dischargeAfterStep = BATTERY_CONDITIONING_STEP;
+      else failCheckpointAfterStep = lastQuarter;
+      assert(showStoredImage("slot") < 0);
+      assert(attemptedWindows.size() == (loseBattery ? 1u : 2u));
+      reboot();
+      assert(quartersPending() && nextBatteryImageStep() == lastQuarter);
+   }
+   for (int oldProgress : {0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA8, 0xA9, 0xAA, 0xAB, 0xAC, 0xAD}) {
+      reset(DISPLAY_PICTURE);
+      usbPower = false;
+      EEPROM.write(PENDING_IMAGE_ADDRESS, PENDING_IMAGE_MARKER);
+      EEPROM.write(QUARTER_PROGRESS_ADDRESS, oldProgress);
+      assert(showStoredImage("slot") == 0 && fullCalls == 0);
+      assert(attemptedWindows == std::vector<int>({-1, 0, 1, 2, 3}));
+   }
+   reset(DISPLAY_PICTURE);
+   usbPower = false;
+   EEPROM.write(PENDING_IMAGE_ADDRESS, PENDING_IMAGE_MARKER);
+   EEPROM.write(QUARTER_PROGRESS_ADDRESS, QUARTER_START + BATTERY_IMAGE_STEPS);
+   assert(showStoredImage("slot") == 0 && attemptedWindows.empty() && quarterCleanupDue());
    reset(DISPLAY_PICTURE);
    usbPower = false;
    EEPROM.write(PENDING_IMAGE_ADDRESS, PENDING_IMAGE_MARKER);

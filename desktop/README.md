@@ -69,7 +69,7 @@ beim Benutzer. Diese Geräteerkennung bestätigt
 noch keinen vollständigen Build-/Flash-Test unter macOS.
 
 Die GUI ist für die Ausführung aus diesem Repository vorgesehen. Alle drei
-Betriebssysteme verwenden denselben Python-Ablauf und `.pio/build/epd13/firmware.bin`.
+Betriebssysteme verwenden denselben Python-Ablauf und `.pio/build/epd13-managed/firmware.bin`. Vor dem Bauen das öffentliche Vertrauensprofil über `PANEL_TRUST_CONFIG` setzen. Beim Start über die grafische Oberfläche können die Profilpfade in der lokalen `.env` im Firmwareverzeichnis stehen. [Profilkonfiguration](../BUILD.md#firmware-für-den-verwalteten-https-abruf)
 Unter Windows wurden Prozessanbindung, Imageprüfung und Build geprüft.
 Native Linux-/macOS-Läufe und eine reale Übertragung mit dem neuen Ablauf stehen
 noch aus; simulierte Tests decken auch die dort verwendeten Portnamen ab.
@@ -183,13 +183,13 @@ Remote-Settings-URL kann beim normalen Bildablauf lokale Einstellungen wieder
 
 ## Firmware bauen, prüfen und flashen
 
-Der Firmwarebereich ist auf das **13,3-Zoll-Panel (`epd13`, ESP32-C6)** und die
+Der Firmwarebereich ist auf das **13,3-Zoll-Panel (Build `epd13-managed`, ESP32-C6)** und die
 Projekt-Firmware ausgelegt. Er zeigt Pfad, Änderungszeit, Größe, SHA-256 und
-Partitionsbelegung des vorhandenen Images.
+Partitionsbelegung des vorhandenen Images. Panel Studio liest diese Angaben beim Start, vor dem Flashen und nach jedem abgeschlossenen Firmwarevorgang automatisch ein.
 
 | Aktion | Direkter Ablauf |
 | --- | --- |
-| Firmware bauen | `python -m platformio run --project-dir … --environment epd13`, anschließend Imageprüfung |
+| Firmware bauen | `python -m platformio run --project-dir … --environment epd13-managed`, anschließend Imageprüfung |
 | Image prüfen | Python-Prüfung aller Flashdateien plus `python -m esptool --chip esp32c6 image-info …` für App und Bootloader |
 | Auf Panel flashen | Imageprüfung, Portprüfung, ROM-Bootloader-Abfrage, anschließend `python -m esptool … write-flash …` |
 
@@ -311,11 +311,9 @@ Verwendete APIs: [Qt for Python](https://doc.qt.io/qtforpython-6/),
 
 ## Werkstatt
 
-Auf der Seite „Werkstatt“ die HTTPS-Basisadresse der Verwaltung und das Werkstattkonto eingeben. CSV-Dateien verwenden die Spalten `beamline,location,model`. JSON-Dateien enthalten dieselben Einträge im Array `orders`. Modelle sind `epd7` oder `epd13`. Die Vorschau zeigt je Beamline den Standort, das Modell, den Abgleichstatus und eine bestehende Belegung. „Vorschau übernehmen“ bestätigt den Import für diese Sitzung.
-
-Das QR-Etikett liefert die öffentliche Panel-ID. „USB-Gerät inventarisieren“ und „Gerät reservieren“ lesen die aktuelle Gerätekennung und den Paneltyp mit einer neuen USB-Diagnose. Nach einem Kabelwechsel dieselbe Arbeitsliste öffnen, das Etikett erneut scannen und die Reservierung mit demselben Werkstattkonto wieder aufnehmen. Am Montageort die tatsächliche Standortangabe und den sechsstelligen Code vom Prüfschild eingeben. Bei einem Ersatzgerät wird mit der Aktivierung das vorherige Gerät gesperrt. Die Werkstattanmeldung bleibt nur im Arbeitsspeicher.
+Unter **Werkstatt → Werkstatt-Assistent öffnen** führt der Dialog von Anmeldung und Arbeitsliste über Inventar, Reservierung und Gerätekonto bis zum Prüfschild und zur Standortaktivierung. Nach einem Fehler bleibt der betroffene Schritt geöffnet. Beim ersten Klick auf „Gerät reservieren“ kann auch eine eigene bestehende Reservierung wieder aufgenommen werden. Vor der Aktivierung prüft die Fachkraft das Etikett, den Montageort und den sechsstelligen Code am Display. Bei einem Ersatzgerät sperrt die Aktivierung das bisherige Panel. Der Werkstattrechner speichert das Passwort ausschließlich während der Sitzung.
 
 „Gerätekonto einrichten“ gleicht zunächst die Reservierung und den von der verwalteten Firmware gemeldeten HTTPS-Ursprung ab. Unmittelbar vor dem Schreiben liest Panel Studio die Gerätekennung nochmals über USB. Das einmalige Passwort geht mit Bild- und Einstellungs-URL direkt in den Konfigurationsbefehl. Bei einer vorhandenen Berechtigung kann ein Zweitschlüssel übertragen werden; die anschließende Bestätigung nach erfolgreichem Geräteabruf erfolgt über die Schlüsselverwaltung. Ein Verbindungsabbruch verwirft die ausstehende lokale Übergabe.
 
 
-Verwaltete Panels können ihre UTC-Zeit über den physisch geschützten Werkstattport beziehen. Bei der Einrichtung oder Rotation eines Gerätekontos gleicht Panel Studio eine als unbestätigt gemeldete Uhr automatisch ab und liest den Zustand vor dem nächsten Schritt erneut aus. Für ein bereits eingerichtetes Gerät die Funktion **Werkstattzeit über USB übertragen** verwenden. Der Werkstattrechner benötigt die richtige Systemzeit.
+Im Pi-Profil funktionieren Gerätekonto, Prüfschild und regulärer Bildabruf auch nach einem Reset ohne Uhrabgleich. Der Assistent erkennt dieses Profil an `firmware.managedClockRequired=false`. Für andere verwaltete Profile mit zeitabhängiger Zertifikatsprüfung gilt der folgende Ablauf. Bei der Einrichtung oder Rotation eines Gerätekontos gleicht Panel Studio eine als unbestätigt gemeldete Uhr automatisch ab und liest den Zustand vor dem nächsten Schritt erneut aus. Für ein bereits eingerichtetes Gerät die Funktion **Werkstattzeit über USB übertragen** verwenden. Der Werkstattrechner benötigt die richtige Systemzeit.

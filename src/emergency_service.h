@@ -155,11 +155,7 @@ class Attributes final : public NimBLECharacteristicCallbacks {
       if (attribute == packedChar && state != Receiving) return;
       if (state == Challenge) {
 #ifdef EPD_TYPE_13INCH
-         if (length == 1 && (data[0] == 3
-#ifdef PANEL_FIXED_IMAGE_CONFIG
-             || data[0] == 4
-#endif
-             ) && buttonWake && millis() < 90000 &&
+         if (length == 1 && (data[0] == 3 || data[0] == 4) && buttonWake && millis() < 90000 &&
              !localPicture::issued && secondaryImageSlotAvailable && !quartersPending()) {
             localPicture::requestedCommand = data[0];
             localPicture::requested = true;
@@ -236,31 +232,7 @@ static bool commitPicture() {
    return false;
 }
 
-static bool releasePicture() {
-#if defined(PANEL_FIXED_IMAGE_CONFIG) && defined(EPD_TYPE_13INCH)
-   const bool localRelease = localPicture::active;
-   const String previousUrl = settings.downloadUrl;
-   const auto previousMode = settings.imageMode;
-   if (localRelease) {
-      settings.downloadUrl = fixedImageUrl;
-      settings.imageMode = 1;
-   } else
-#endif
-   if (!emergencyImageActive()) return false;
-   const String oldTag = settings.lastModified;
-   const uint8_t oldOverride = EEPROM.read(EMERGENCY_ACTIVE_ADDRESS);
-   EEPROM.write(EMERGENCY_ACTIVE_ADDRESS, 0);
-   settings.lastModified = "";
-   if (saveSettingsToFlash(EEPROM_SETTINGS_ADR)) return true;
-#if defined(PANEL_FIXED_IMAGE_CONFIG) && defined(EPD_TYPE_13INCH)
-   settings.downloadUrl = previousUrl;
-   settings.imageMode = previousMode;
-#endif
-   settings.lastModified = oldTag;
-   EEPROM.write(EMERGENCY_ACTIVE_ADDRESS, oldOverride);
-   saveSettingsToFlash(EEPROM_SETTINGS_ADR);
-   return false;
-}
+#include "emergency_release.h"
 
 static void poll() {
 #ifdef EPD_TYPE_13INCH

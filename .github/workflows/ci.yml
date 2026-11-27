@@ -67,9 +67,16 @@ jobs:
       - name: Install Panel Studio dependencies (PlatformIO, esptool, PySide6, pyserial)
         run: python -m pip install -r desktop/requirements.txt
 
-      - name: Build and verify epd13 with the Panel Studio workflow
+      - name: Build and verify epd13-managed with the Panel Studio workflow
         working-directory: desktop
+        env:
+          PANEL_TRUST_CONFIG: tests/fixtures/ci_trust.h
         run: python -m panel_studio.firmware_cli build
+
+      - name: Verify the managed artifact with the Windows build script
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./build.ps1 -VerifyOnly
 
       - name: Build epd7
         run: python -m platformio run --environment epd7
