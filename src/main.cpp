@@ -255,6 +255,9 @@ constexpr uint8_t QUARTER_START = 0xB8;
 constexpr uint8_t QUARTER_CLEANUP_DUE = 0xB1;
 static_assert(1452 + sizeof(uint32_t) <= QUARTER_PROGRESS_ADDRESS && QUARTER_ROTATION_ADDRESS < 1500);
 #ifdef EPD_TYPE_13INCH
+constexpr int WEAK_USB_ADDRESS = QUARTER_ROTATION_ADDRESS + 1;
+static_assert(WEAK_USB_ADDRESS < 1500);
+
 static int nextBatteryImageStep() {
    const uint8_t progress = EEPROM.read(QUARTER_PROGRESS_ADDRESS);
    // Replay interrupted legacy renders from the first conditioned, edge-to-edge quarter.
@@ -350,6 +353,7 @@ static RenderJournal renderJournal;
 static RenderJournal renderJournalAtBoot;
 static bool renderJournalStorageOk = true;
 static bool renderMonitoring = false;
+static bool vbusEventArmed = false;
 static uint32_t lastRenderHeartbeat = 0;
 static uint32_t lastRenderStatusLog = 0;
 static int lastRenderLoggedVoltage = 0;
@@ -3420,12 +3424,66 @@ bool usbInit() {
    }
 }
 
-bool usbCheckConnect() {
+constexpr uint8_t FUSB_STATUS = 0x11;
+constexpr uint8_t FUSB_INTERRUPT = 0x14;
+constexpr uint8_t FUSB_I_VBUS_CHG = 0x10;
+
+static int readUsbRegister(uint8_t address) {
    Wire.beginTransmission(USBC_ADDR);
-   Wire.write(0x11);
-   if (Wire.endTransmission(true) != 0 || Wire.requestFrom(USBC_ADDR, 1) != 1) return false;
-   const int status = Wire.read();
-   return status >= 0 && (status & 0x48) == 0x08;
+   Wire.write(address);
+   if (Wire.endTransmission(true) != 0 || Wire.requestFrom(USBC_ADDR, 1) != 1) return -1;
+   return Wire.read();
+}
+
+static bool validVbus(int status) {
+   return status >= 0 && (status & 0x48) == 0x08; // VBUSOK set, VSAFE0V clear.
+}
+
+bool usbCheckConnect() {
+   return validVbus(readUsbRegister(FUSB_STATUS));
+}
+
+#ifdef EPD_TYPE_13INCH
+constexpr uint8_t WEAK_USB_MARKER = 0xD6;
+static bool weakUsbSupply() {
+   return EEPROM.read(WEAK_USB_ADDRESS) == WEAK_USB_MARKER;
+}
+#endif
+
+bool usbAllowsFullRefresh() {
+#ifdef EPD_TYPE_13INCH
+   if (weakUsbSupply()) return false;
+   if (renderMonitoring && vbusEventArmed && (renderJournal.usbObservation & VbusOkAtStart)) {
+      const int events = readUsbRegister(FUSB_INTERRUPT);
+      if (events >= 0 && (events & FUSB_I_VBUS_CHG)) {
+         EEPROM.write(WEAK_USB_ADDRESS, WEAK_USB_MARKER); // Committed by finishImageRender.
+         return false;
+      }
+   }
+#endif
+   return usbCheckConnect();
+}
+
+static bool clearVbusChange() {
+   Wire.beginTransmission(USBC_ADDR);
+   Wire.write(FUSB_INTERRUPT);
+   Wire.write(FUSB_I_VBUS_CHG); // Write one to clear only this latched event.
+   return Wire.endTransmission(true) == 0;
+}
+
+static uint8_t observeRenderUsb(bool armed) {
+   uint8_t observation = 0;
+   const int events = armed ? readUsbRegister(FUSB_INTERRUPT) : -1;
+   if (events >= 0) {
+      observation |= VbusChangeKnown;
+      if (events & FUSB_I_VBUS_CHG) observation |= VbusChanged;
+   }
+   const int status = readUsbRegister(FUSB_STATUS);
+   if (status >= 0) {
+      observation |= VbusStatusKnown;
+      if (validVbus(status)) observation |= VbusOk;
+   }
+   return observation;
 }
 
 int accInit(bool skipInit) {
@@ -3622,6 +3680,9 @@ bool resetAll(bool resetWifi) {
 #ifdef PANEL_EMERGENCY_CONFIG
    EEPROM.write(EMERGENCY_ACTIVE_ADDRESS, 0);
 #endif
+#ifdef EPD_TYPE_13INCH
+   EEPROM.write(WEAK_USB_ADDRESS, 0);
+#endif
    EEPROM.write(QUARTER_PROGRESS_ADDRESS, 0);
    EEPROM.write(PENDING_IMAGE_ADDRESS, 0);
    activeImageDigest = "";
@@ -3764,7 +3825,7 @@ static bool renderStoredBatteryStep(int step) {
    prepareSpiBusForFlash();
    auto candidate = SerialFlash.open(activeImageSlotName());
    uint32_t offset;
-   const bool ok = secondaryImageSlotAvailable && storedRasterOffset(candidate, offset) &&
+   const bool ok = storedRasterOffset(candidate, offset) &&
                    writeBatteryImageStep13(SPI, candidate, offset, EEPROM.read(QUARTER_ROTATION_ADDRESS) == 1, step);
    if (candidate) candidate.close();
    return ok;
@@ -3794,6 +3855,47 @@ static bool saveRenderJournal() {
    renderJournalStorageOk = EEPROM.commit();
    if (!renderJournalStorageOk) Serial.println("[IMAGE] Could not persist render state.");
    return renderJournalStorageOk;
+}
+
+// A hard reset during the same cooldown must never count as a new render failure.
+static unsigned renderPowerDelay(esp_reset_reason_t reason, bool timerWake) {
+#ifdef EPD_TYPE_13INCH
+   // A completed quarter image may be cleaned up on a new USB connection. Require a
+   // battery wake with both VSAFE0V and CC detach; an I2C failure is not a disconnect.
+   if (weakUsbSupply() && quarterCleanupDue() && !renderNeedsRecovery(renderJournal)) {
+      const int status = readUsbRegister(FUSB_STATUS);
+      if (status >= 0 && (status & 0x49) == 0x40) {
+         EEPROM.write(WEAK_USB_ADDRESS, 0);
+         if (!EEPROM.commit()) EEPROM.write(WEAK_USB_ADDRESS, WEAK_USB_MARKER);
+      }
+   }
+#endif
+   if (!renderNeedsRecovery(renderJournal) || renderJournal.stage == RenderStage::Failed) return 0;
+   constexpr unsigned delays[] = {60, 300, 900, 3600};
+   constexpr uint8_t levels = sizeof(delays) / sizeof(delays[0]);
+   const bool powerReset = reason == ESP_RST_BROWNOUT || reason == ESP_RST_POWERON || reason == ESP_RST_PWR_GLITCH;
+#ifdef EPD_TYPE_13INCH
+   // Also adopt interruptions already counted by the previous backoff-only firmware.
+   const bool enableQuarters = renderJournal.target == DISPLAY_PICTURE && !weakUsbSupply() &&
+                               (powerReset || renderJournal.countedResetReason != 0) &&
+                               ((renderJournal.usbObservation & VbusOkAtStart) || usbCheckConnect());
+   if (enableQuarters) {
+      EEPROM.write(WEAK_USB_ADDRESS, WEAK_USB_MARKER);
+      if (renderJournal.countedResetReason && !saveRenderJournal())
+         Serial.println("[POWER] Could not persist segmented USB mode.");
+   }
+#endif
+   if (renderJournal.countedResetReason == 0) {
+      if (!powerReset) return 0;
+      if (renderJournal.powerRetryLevel < levels) ++renderJournal.powerRetryLevel;
+      renderJournal.countedResetReason = uint8_t(reason);
+      if (!saveRenderJournal()) Serial.println("[POWER] Retry delay could not be persisted.");
+   }
+   else if (reason == ESP_RST_DEEPSLEEP && timerWake) {
+      return 0;
+   }
+   const uint8_t level = renderJournal.powerRetryLevel;
+   return level >= 1 && level <= levels ? delays[level - 1] : delays[levels - 1];
 }
 
 void noteRenderStage(RenderStage stage) {
@@ -3836,7 +3938,9 @@ static bool beginImageRender(uint8_t target) {
    }
    systemData.vddValue = readVDD(true);
    const uint32_t attempt = renderJournal.attempt + 1;
+   const uint8_t retryLevel = renderNeedsRecovery(renderJournal) ? renderJournal.powerRetryLevel : 0;
    renderJournal = {};
+   renderJournal.powerRetryLevel = retryLevel;
    renderJournal.magic = RENDER_JOURNAL_MAGIC;
    renderJournal.attempt = attempt;
    renderJournal.startedMs = millis();
@@ -3844,11 +3948,13 @@ static bool beginImageRender(uint8_t target) {
    renderJournal.target = target;
    renderJournal.slot = settings.activeSlot;
    renderJournal.stage = RenderStage::Preparing;
+   if (usbCheckConnect()) renderJournal.usbObservation = VbusOkAtStart;
    renderJournal.result = -1;
    if (!saveRenderJournal()) {
       if (settings.chargerMode) chargeMode(true);
       return false;
    }
+   vbusEventArmed = clearVbusChange();
    renderMonitoring = true;
    lastRenderHeartbeat = lastRenderStatusLog = millis();
    lastRenderLoggedVoltage = systemData.vddValue;
@@ -3864,6 +3970,12 @@ static int finishImageRender(int result, bool segmented = false) {
    const uint8_t oldPending = EEPROM.read(PENDING_IMAGE_ADDRESS);
    const uint8_t oldProgress = EEPROM.read(QUARTER_PROGRESS_ADDRESS);
    if (result == 0 && !waitDisplayComplete(false)) result = -1;
+   renderJournal.usbObservation |= observeRenderUsb(vbusEventArmed);
+#ifdef EPD_TYPE_13INCH
+   const uint8_t usb = renderJournal.usbObservation;
+   if ((usb & VbusOkAtStart) && ((usb & VbusChanged) || (usb & (VbusStatusKnown | VbusOk)) == VbusStatusKnown))
+      EEPROM.write(WEAK_USB_ADDRESS, WEAK_USB_MARKER);
+#endif
    renderMonitoring = false;
    display.epd2.setBusyCallback(nullptr, nullptr);
    renderJournal.elapsedMs = millis() - renderJournal.startedMs;
@@ -3955,8 +4067,22 @@ static void runQuarterTrial() {
 
 #ifdef EPD_TYPE_13INCH
 static int showQuarterImage() {
+   if (!quartersPending()) {
+      // A full redraw, BLE upload or cleanup retry can start without quarter checkpoints.
+      const uint8_t oldProgress = EEPROM.read(QUARTER_PROGRESS_ADDRESS);
+      const uint8_t oldRotation = EEPROM.read(QUARTER_ROTATION_ADDRESS);
+      const uint8_t oldPending = EEPROM.read(PENDING_IMAGE_ADDRESS);
+      EEPROM.write(QUARTER_PROGRESS_ADDRESS, QUARTER_START);
+      EEPROM.write(QUARTER_ROTATION_ADDRESS, displaySettings.rotationPicture > 0);
+      EEPROM.write(PENDING_IMAGE_ADDRESS, PENDING_IMAGE_MARKER);
+      if (!EEPROM.commit()) {
+         EEPROM.write(QUARTER_PROGRESS_ADDRESS, oldProgress);
+         EEPROM.write(QUARTER_ROTATION_ADDRESS, oldRotation);
+         EEPROM.write(PENDING_IMAGE_ADDRESS, oldPending);
+         return -1;
+      }
+   }
    int step = nextBatteryImageStep();
-   if (step < 0) return -1;
    renderPending = true;
    desiredPresentation = DISPLAY_PICTURE;
    if (!beginImageRender(DISPLAY_PICTURE)) return -1;
@@ -4017,6 +4143,18 @@ static int showUsbNotice(const String &fileName) {
 }
 
 int showStoredImage(const String &fileName, bool sourceUnchanged = false) {
+   bool restoreErrorRegion = false;
+#ifdef EPD_TYPE_13INCH
+   restoreErrorRegion = sourceUnchanged && !quarterCleanupDue() && !newImageNeedsRender() && (renderedPresentation == DISPLAY_ERROR_OVERLAY ||
+                         renderedPresentation == DISPLAY_USB_NOTICE) &&
+                        !renderNeedsRecovery(renderJournal);
+   if (!restoreErrorRegion && weakUsbSupply()) {
+      Serial.println("[POWER] Using battery refresh sequence for weak USB supply.");
+      return showQuarterImage();
+   }
+#else
+   (void)sourceUnchanged;
+#endif
    if (!usbCheckConnect()) {
 #ifdef EPD_TYPE_13INCH
       if (quartersPending()) return showQuarterImage();
@@ -4024,14 +4162,6 @@ int showStoredImage(const String &fileName, bool sourceUnchanged = false) {
       showUsbNotice(fileName);
       return RENDER_USB_REQUIRED;
    }
-   bool restoreErrorRegion = false;
-#ifdef EPD_TYPE_13INCH
-   restoreErrorRegion = sourceUnchanged && !quarterCleanupDue() && !newImageNeedsRender() && (renderedPresentation == DISPLAY_ERROR_OVERLAY ||
-                         renderedPresentation == DISPLAY_USB_NOTICE) &&
-                        !renderNeedsRecovery(renderJournal);
-#else
-   (void)sourceUnchanged;
-#endif
    desiredPresentation = DISPLAY_PICTURE;
    renderPending = true;
    if (!beginImageRender(DISPLAY_PICTURE)) return -1;
@@ -4043,7 +4173,7 @@ int showStoredImage(const String &fileName, bool sourceUnchanged = false) {
    result = finishImageRender(result);
    if (result == RENDER_USB_REQUIRED) {
 #ifdef EPD_TYPE_13INCH
-      if (quartersPending()) return showQuarterImage();
+      if (weakUsbSupply() || quartersPending()) return showQuarterImage();
 #endif
       showUsbNotice(fileName);
    }
@@ -4683,6 +4813,20 @@ void setup() {
 
    systemData.vddValue = readVDD(false);
    checkSerialBootloaderCommand();
+   eepromReady = EepromInit(EEPROM_SIZE);
+   loadRenderJournal();
+   const esp_reset_reason_t reason = esp_reset_reason();
+   const unsigned powerDelay = renderPowerDelay(reason, esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_TIMER);
+   if (powerDelay) {
+      Serial.printf("[POWER] Render %lu interrupted (%s, stage=%s). Retry level %u, sleeping %u seconds.\n",
+                    (unsigned long)renderJournal.attempt, resetReasonName(esp_reset_reason_t(renderJournal.countedResetReason)),
+                    renderStageName(renderJournal.stage), renderJournal.powerRetryLevel, powerDelay);
+      Serial.flush();
+      // The panel and radio have not been initialized. Keep charging and motion wake off.
+      esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL);
+      esp_sleep_enable_timer_wakeup(uint64_t(powerDelay) * uS_TO_S_FACTOR);
+      esp_deep_sleep_start();
+   }
    if (!systemData.usbConnected && systemData.vddValue < BAT_OFF_VALUE) {
       if (DEBUG_FLAG)
          Serial.printf("[MAIN] Bat low protection: %dmV\n", systemData.vddValue);
@@ -4690,7 +4834,7 @@ void setup() {
       // Empty rechargeable batteries must be able to charge when USB is plugged in while the
       // frame sleeps: take the charger setting from the memory (off unless the user switched it on).
       bool drawNotice = false;
-      if (EepromInit(EEPROM_SIZE)) {
+      if (eepromReady) {
          settings.chargerMode = storedChargerMode();
          // The display says once that the batteries are empty (see loop()). After that, and
          // with an empty memory, the frame only sleeps.
@@ -4711,7 +4855,6 @@ void setup() {
 #endif
    }
 
-   eepromReady = EepromInit(EEPROM_SIZE);
    // pinMode(DISP_POWER, INPUT); // USB TEST PINS TODO: only paper 7
    pinMode(INT_PIN, INPUT);
    pinMode(BUSY_PIN, INPUT);
@@ -4731,7 +4874,6 @@ void setup() {
 
    // Load credentials & settings from EEPROM
    restoreSettingsToFlash(EEPROM_SETTINGS_ADR);
-   loadRenderJournal();
    displaySetOverlayOption(DEVICE_INFO_STRING, true);
    displaySetRotation(settings.autoRotation ? 0 : settings.manualOrientation);
    // myEsp32FOTA removed
@@ -4877,6 +5019,10 @@ void loop() {
 
       // Fallback: If in BLE mode but the file is missing and we have a download URL configured, switch to URL mode
       bool forcedImageRefresh = forceStoredImageRefresh || quartersPending();
+#ifdef EPD_TYPE_13INCH
+      forcedImageRefresh |= weakUsbSupply() && renderNeedsRecovery(renderJournal) &&
+                            renderJournal.target == DISPLAY_PICTURE && renderJournal.slot == settings.activeSlot;
+#endif
 #ifdef PANEL_EMERGENCY_CONFIG
       forcedImageRefresh |= emergencyImageActive() && newImageNeedsRender();
 #endif
@@ -4944,7 +5090,7 @@ void loop() {
             setSuccess = 0;
          }
          else if (dlSuccess == 0 || settings.imageMode == 0 ||
-                  renderedPresentation != DISPLAY_PICTURE || renderPending || (quarterCleanupDue() && usbCheckConnect())) {
+                  renderedPresentation != DISPLAY_PICTURE || renderPending || (quarterCleanupDue() && usbAllowsFullRefresh())) {
             WiFi.disconnect(true);
             setSuccess = showStoredImage(fileName, dlSuccess == DL_NOT_MODIFIED);
          }

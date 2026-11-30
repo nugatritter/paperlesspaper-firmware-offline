@@ -70,6 +70,7 @@ void displayTypeDetect();
 void displayOverlays(DisplayType &display, DisplayInfo displayData, bool invertColors, bool fullcolor = false);
 constexpr int RENDER_USB_REQUIRED = -11;
 bool usbCheckConnect();
+bool usbAllowsFullRefresh();
 int showUsbPowerOverlay(String fileName);
 int setImageFromFS_7inch(String fileName, bool errorOverlay = false);
 int setImageFromFS_13inch(String fileName, bool doRefresh = true, bool errorOverlay = false, bool restoreErrorOverlay = false, bool powerNotice = false);

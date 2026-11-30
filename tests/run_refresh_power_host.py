@@ -28,7 +28,7 @@ void digitalWrite(int, int) {}
 bool connected = true;
 bool losePower = false;
 bool refreshDenied = false;
-bool usbCheckConnect() { return connected; }
+bool usbAllowsFullRefresh() { return connected; }
 struct { void println(const char *) {} } Serial;
 enum class CsType { CS_NONE = 0, CS_MASTER = 1, CS_SLAVE = 2, CS_MASTER_SLAVE = 3 };
 CsType operator|(CsType a, CsType b) { return CsType(int(a) | int(b)); }

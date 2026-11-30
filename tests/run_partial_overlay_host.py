@@ -31,7 +31,8 @@ progress_end = main_source.index("int StartCounter", progress_start)
 storage_source = '#include "epaper_partial_13.h"\n' + main_source[progress_start:progress_end]
 download_start = main_source.index("int processHttpDownload() {")
 download_end = main_source.index("void initFirstBoot(", download_start)
-for name, functions in (("presentation_recovery", main_source[function_start:function_end]),
+usb_source = main_source[main_source.index("constexpr uint8_t FUSB_STATUS"):main_source.index("int accInit(bool skipInit) {")]
+for name, functions in (("presentation_recovery", usb_source + main_source[function_start:function_end]),
                         ("quarter_download", main_source[download_start:download_end])):
     harness = (project / f"tests/{name}_host.cpp").read_text(encoding="utf-8")
     translation_unit = build_directory / f"{name}_host.cpp"

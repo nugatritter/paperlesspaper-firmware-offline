@@ -8,6 +8,7 @@ import serial
 from serial.tools import list_ports
 from PySide6.QtCore import QObject, QThread, QTimer, Signal
 
+from .serial_port import open_panel_port
 from .protocol import LineDecoder, command_name, parse_reply, safe_command_label
 from .schedule import CycleSchedule
 
@@ -42,10 +43,7 @@ class SerialWorker(QThread):
         connection = None
         try:
             connection = self.serial_factory(port=None, baudrate=115200, timeout=0.05, write_timeout=1)
-            connection.dtr = False
-            connection.rts = False
-            connection.port = self.port
-            connection.open()
+            open_panel_port(connection, self.port)
             self.opened.emit()
             decoder = LineDecoder()
             while not self.stop_requested.is_set():

@@ -1,5 +1,6 @@
 """Firmware validation and orchestration tests; all hardware access is simulated."""
 from contextlib import ExitStack
+import errno
 import hashlib
 import os
 from pathlib import Path
@@ -225,6 +226,37 @@ class WorkflowTests(unittest.TestCase):
         self.assertFalse(connection.dtr)
         self.assertFalse(connection.rts)
         connection.write.assert_called_with(b"\nB")
+        connection.close.assert_called_once()
+
+    @unittest.skipUnless(os.name == "posix", "termios is available on POSIX")
+    def test_macos_retries_temporary_configuration_failure(self):
+        import termios
+        connection = Mock()
+        connection.open.side_effect = [termios.error(errno.EINVAL, "Invalid argument"), None]
+        connection.in_waiting = 20
+        connection.read.return_value = b"ROM Download Bootloader"
+        self.serial.side_effect = None
+        self.serial.return_value = connection
+        with patch("sys.platform", "darwin"), patch.object(workflow.time, "sleep"), \
+                patch.object(workflow, "probe_bootloader", side_effect=[False, True]):
+            workflow.enter_bootloader(self.project, "/dev/cu.usbserial-110", False, 5, self.report)
+        self.assertEqual(connection.open.call_count, 2)
+        connection.write.assert_called_once_with(b"\nB")
+
+    @unittest.skipUnless(os.name == "posix", "termios is available on POSIX")
+    def test_macos_persistent_configuration_failure_stops_before_bootloader_request(self):
+        import termios
+        connection = Mock(baudrate=115200)
+        connection.open.side_effect = termios.error(errno.EINVAL, "Invalid argument")
+        self.serial.side_effect = None
+        self.serial.return_value = connection
+        with patch("sys.platform", "darwin"), patch.object(workflow.time, "sleep"), \
+                patch.object(workflow, "probe_bootloader", return_value=False), \
+                self.assertRaisesRegex(WorkflowError, "115200 Baud.*USB-Datenkabel") as caught:
+            workflow.enter_bootloader(self.project, "/dev/cu.usbserial-110", False, 5, self.report)
+        self.assertEqual(caught.exception.exit_code, 5)
+        self.assertEqual(connection.open.call_count, 3)
+        connection.write.assert_not_called()
         connection.close.assert_called_once()
 
     def test_manual_bootloader_failure_does_not_send_commands(self):

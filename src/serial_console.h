@@ -86,6 +86,12 @@ static void appendRenderDiagnostics(JsonObject output, const RenderJournal &reco
    output["elapsedMsAtCheckpoint"] = record.elapsedMs;
    output["batteryBeforeMv"] = record.batteryBeforeMv;
    output["sampledMinimumBatteryMv"] = record.batteryMinimumMv;
+   output["powerRetryLevel"] = record.powerRetryLevel;
+   if (record.countedResetReason) output["powerReset"] = resetReasonName(esp_reset_reason_t(record.countedResetReason));
+   output["vbusThresholdChanged"] = nullptr;
+   output["vbusOkAtEnd"] = nullptr;
+   if (record.usbObservation & VbusChangeKnown) output["vbusThresholdChanged"] = bool(record.usbObservation & VbusChanged);
+   if (record.usbObservation & VbusStatusKnown) output["vbusOkAtEnd"] = bool(record.usbObservation & VbusOk);
 }
 
 static void appendSerialDiagnostics(JsonDocument &reply) {
@@ -189,6 +195,7 @@ static void appendSerialDiagnostics(JsonDocument &reply) {
    render["quartersCompleted"] = quartersPending() ? nextBatteryImageStep() :
                                  (quarterCleanupDue() ? BATTERY_IMAGE_STEPS : 0);
    render["quartersPending"] = quartersPending();
+   render["weakUsbSegmented"] = weakUsbSupply();
    render["usbCleanupDue"] = quarterCleanupDue();
 #endif
    render["storageOk"] = renderJournalStorageOk;

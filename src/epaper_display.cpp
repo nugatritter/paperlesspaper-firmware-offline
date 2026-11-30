@@ -45,7 +45,7 @@ static bool refreshDenied = false;
 
 // GxEPD2 calls this immediately before DRF, including refreshes inside nextPage().
 bool allowPanelRefreshCommand() {
-   if (usbCheckConnect()) return true;
+   if (usbAllowsFullRefresh()) return true;
    refreshDenied = true;
    Serial.println("[POWER] Full refresh deferred: USB power required.");
    return false;

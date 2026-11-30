@@ -15,6 +15,7 @@ import sys
 import tempfile
 import time
 
+from .serial_port import open_panel_port
 from .firmware_core import (
     APP_CAPACITY, BUILD_DIRECTORY, ENVIRONMENT, PROJECT_ROOT, UPLOAD_SPEEDS, WorkflowError,
     flash_arguments, prepare_images, stage_images, validate_partition_csv, validate_port_name,
@@ -223,11 +224,8 @@ def enter_bootloader(project: Path, port: str, manual: bool, timeout: int, repor
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         connection = serial.Serial(port=None, baudrate=115200, timeout=0.1, write_timeout=1)
-        connection.dtr = False
-        connection.rts = False
-        connection.port = port
         try:
-            connection.open()
+            open_panel_port(connection, port)
             serial_text = ""
             next_request = 0
             listen_until = min(deadline, time.monotonic() + 5)
@@ -244,7 +242,7 @@ def enter_bootloader(project: Path, port: str, manual: bool, timeout: int, repor
                         time.sleep(0.25)
                         break
         except (OSError, serial.SerialException) as error:
-            raise WorkflowError(f"Serieller Zugriff fehlgeschlagen: {error}. Port freigeben und USB-Berechtigungen prüfen.", 5) from error
+            raise WorkflowError(f"Serieller Zugriff auf {port} fehlgeschlagen: {error}", 5) from error
         finally:
             connection.close()
         # The reader must release the port before esptool opens it.

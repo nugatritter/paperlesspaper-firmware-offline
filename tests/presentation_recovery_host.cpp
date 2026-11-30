@@ -20,7 +20,32 @@ constexpr int PENDING_IMAGE_MARKER = 0x53;
 bool usbPower = true;
 bool hasBacking = true;
 int warningCalls = 0;
-bool usbCheckConnect() { return usbPower; }
+enum esp_reset_reason_t { ESP_RST_POWERON = 1, ESP_RST_SW = 3, ESP_RST_DEEPSLEEP = 8,
+                          ESP_RST_BROWNOUT = 9, ESP_RST_PWR_GLITCH = 14 };
+constexpr int USBC_ADDR = 0x21;
+bool vbusEventArmed;
+struct {
+   uint8_t address, data;
+   int writes, latched;
+   bool failClear, failStatus, failEvents;
+   void beginTransmission(int device) { assert(device == USBC_ADDR); writes = 0; }
+   void write(uint8_t value) {
+      if (writes++ == 0) address = value;
+      else data = value;
+   }
+   int endTransmission(bool) {
+      if (writes == 2) {
+         assert(address == 0x14 && data == 0x10);
+         if (failClear) return 1;
+         latched &= ~data;
+      }
+      return 0;
+   }
+   int requestFrom(int, int) const {
+      return (address == 0x14 ? !failEvents : !failStatus);
+   }
+   int read() const { return address == 0x14 ? latched : usbPower ? 0x08 : 0x40; }
+} Wire;
 bool hasValidFlashImage(const char *) { return hasBacking; }
 constexpr uint8_t DISPLAY_ERROR_OVERLAY = 4;
 constexpr int EEPROM_DISPLAY_CONTENT_ADR = 230;
@@ -52,6 +77,9 @@ int batteryMv = 5350;
 int batterySamples = 0;
 bool interruptRender;
 struct PowerCut {};
+#ifdef EPD_TYPE_13INCH
+struct { int rotationPicture; } displaySettings;
+#endif
 struct { bool chargerMode; uint8_t activeSlot; } settings;
 struct { int vddValue; } systemData;
 struct {
@@ -93,7 +121,16 @@ int performRender() {
    if (interruptRender) throw PowerCut{};
    return renderResult;
 }
-int setImageFromFS(const String &) { fullCalls++; return performRender(); }
+bool usbAllowsFullRefresh();
+bool vbusDipBeforeCommand = false;
+int setImageFromFS(const String &) {
+   fullCalls++;
+   if (vbusDipBeforeCommand) {
+      Wire.latched |= 0x10;
+      if (!usbAllowsFullRefresh()) return RENDER_USB_REQUIRED;
+   }
+   return performRender();
+}
 int restoreImageErrorOverlay(const String &, bool) { partialCalls++; return performRender(); }
 
 int showUsbPowerOverlay(const String &) { warningCalls++; return performRender(); }
@@ -116,6 +153,8 @@ bool renderStoredBatteryStep(int step) {
 // PRODUCTION_SOURCE
 
 void reset(uint8_t presentation = DISPLAY_ERROR_OVERLAY) {
+   Wire = {};
+   vbusDipBeforeCommand = false;
    attemptedWindows.clear();
    cutDuringWindow = dischargeAfterStep = failCheckpointAfterStep = -2;
    usbPower = hasBacking = true;
@@ -151,7 +190,140 @@ void checkCalls(bool partialRequested) {
    assert(partialCalls == (partialExpected ? 1 : 0));
    assert(fullCalls == (partialExpected ? 0 : 1));
 }
+void testPowerRecovery() {
+   reset(DISPLAY_PICTURE);
+   EEPROM.write(PENDING_IMAGE_ADDRESS, PENDING_IMAGE_MARKER);
+   assert(renderPowerDelay(ESP_RST_POWERON, false) == 0);
+   for (unsigned expectedDelay : {60U, 300U, 900U, 3600U, 3600U}) {
+      assert(beginImageRender(DISPLAY_PICTURE));
+      noteRenderStage(RenderStage::Refreshing);
+      reboot();
+      assert(renderPowerDelay(ESP_RST_SW, false) == 0);
+      assert(renderPowerDelay(ESP_RST_DEEPSLEEP, true) == 0);
+      assert(renderPowerDelay(ESP_RST_BROWNOUT, false) == expectedDelay);
+      auto level = renderJournal.powerRetryLevel;
+      auto commits = EEPROM.commits;
+      for (auto reason : {ESP_RST_POWERON, ESP_RST_SW, ESP_RST_DEEPSLEEP}) {
+         reboot();
+         assert(renderPowerDelay(reason, false) == expectedDelay);
+         assert(renderJournal.powerRetryLevel == level && EEPROM.commits == commits);
+      }
+      reboot();
+      assert(renderPowerDelay(ESP_RST_DEEPSLEEP, true) == 0);
+      assert(newImageNeedsRender() && renderJournal.stage == RenderStage::Refreshing);
+   }
+   assert(showStoredImage("slot", true) == 0);
+   reboot();
+   assert(renderPowerDelay(ESP_RST_POWERON, false) == 0 && !newImageNeedsRender());
+   assert(beginImageRender(DISPLAY_PICTURE) && renderJournal.powerRetryLevel == 0);
+   reboot();
+   assert(renderPowerDelay(ESP_RST_POWERON, false) == 60);
+   assert(renderJournal.countedResetReason == ESP_RST_POWERON);
+   assert(renderPowerDelay(ESP_RST_DEEPSLEEP, true) == 0);
+   assert(beginImageRender(DISPLAY_PICTURE));
+   assert(finishImageRender(-1) < 0);
+   reboot();
+   assert(renderPowerDelay(ESP_RST_BROWNOUT, false) == 0);
+   reset();
+   assert(beginImageRender(DISPLAY_PICTURE));
+   reboot();
+   EEPROM.failCommit = true;
+   assert(renderPowerDelay(ESP_RST_PWR_GLITCH, false) == 60 && !renderJournalStorageOk);
+}
+
+void testVbusObservation() {
+   reset();
+   Wire.latched = 0x30;
+   assert(beginImageRender(DISPLAY_PICTURE));
+   assert(Wire.latched == 0x20);
+   Wire.latched |= 0x10;
+#ifdef EPD_TYPE_13INCH
+   assert(!usbAllowsFullRefresh() && weakUsbSupply());
+#endif
+   assert(finishImageRender(0) == 0);
+   reboot();
+   assert(renderJournal.usbObservation == (VbusOkAtStart | VbusChangeKnown | VbusChanged | VbusStatusKnown | VbusOk));
+
+   usbPower = false;
+   assert(beginImageRender(DISPLAY_PICTURE));
+   assert(finishImageRender(-1) < 0);
+   assert(renderJournal.usbObservation == (VbusChangeKnown | VbusStatusKnown));
+   Wire.failClear = true;
+   Wire.latched |= 0x10;
+   assert(beginImageRender(DISPLAY_PICTURE));
+   assert(finishImageRender(0) == 0 && renderJournal.usbObservation == VbusStatusKnown);
+   Wire.failClear = false;
+   Wire.failEvents = Wire.failStatus = true;
+   assert(!usbCheckConnect());
+   assert(beginImageRender(DISPLAY_PICTURE));
+   assert(finishImageRender(0) == 0 && renderJournal.usbObservation == 0);
+}
+
+#ifdef EPD_TYPE_13INCH
+void testSegmentedUsbRecovery() {
+   reset(DISPLAY_PICTURE);
+   displaySettings.rotationPicture = 1;
+   interruptRender = true;
+   try { showStoredImage("slot"); assert(false); } catch (const PowerCut &) {}
+   reboot();
+   assert(renderPowerDelay(ESP_RST_POWERON, false) == 60);
+   reboot();
+   assert(renderPowerDelay(ESP_RST_DEEPSLEEP, true) == 0);
+   assert(usbCheckConnect() && !usbAllowsFullRefresh());
+   cutDuringWindow = 2;
+   try { showStoredImage("slot"); assert(false); } catch (const PowerCut &) {}
+   assert(EEPROM.read(QUARTER_ROTATION_ADDRESS) == 1);
+   assert(attemptedWindows == std::vector<int>({-1, 0, 1, 2}));
+   reboot();
+   assert(renderPowerDelay(ESP_RST_POWERON, false) == 300);
+   reboot();
+   assert(renderPowerDelay(ESP_RST_DEEPSLEEP, true) == 0);
+   cutDuringWindow = -2;
+   attemptedWindows.clear();
+   assert(showStoredImage("slot") == 0);
+   assert(attemptedWindows == std::vector<int>({-1, 2, 3}) && fullCalls == 1);
+   reboot();
+   assert(quarterCleanupDue() && !renderPending && !usbAllowsFullRefresh());
+   Wire.failStatus = true;
+   renderPowerDelay(ESP_RST_DEEPSLEEP, true);
+   assert(weakUsbSupply());
+   Wire.failStatus = false;
+   usbPower = false;
+   renderPowerDelay(ESP_RST_DEEPSLEEP, true);
+   assert(!weakUsbSupply());
+   usbPower = true;
+   assert(usbAllowsFullRefresh() && showStoredImage("slot", true) == 0 && fullCalls == 2);
+
+   // A dip during controller startup can recover before the command's live status check.
+   reset(DISPLAY_PICTURE);
+   vbusDipBeforeCommand = true;
+   assert(showStoredImage("slot") == 0);
+   assert(usbCheckConnect() && weakUsbSupply() && quarterCleanupDue() && !renderPending);
+   assert(attemptedWindows == std::vector<int>({-1, 0, 1, 2, 3}));
+   reboot();
+   attemptedWindows.clear();
+   assert(showStoredImage("new-active-slot") == 0 && fullCalls == 1 && attemptedWindows.size() == 5);
+
+   // Upgrade after the prior firmware has already counted this attempt (field log 109).
+   reset(DISPLAY_PICTURE);
+   assert(beginImageRender(DISPLAY_PICTURE));
+   renderJournal.stage = RenderStage::Refreshing;
+   renderJournal.usbObservation = 0;
+   renderJournal.powerRetryLevel = 2;
+   renderJournal.countedResetReason = ESP_RST_POWERON;
+   assert(saveRenderJournal());
+   reboot();
+   assert(renderPowerDelay(ESP_RST_DEEPSLEEP, true) == 0 && weakUsbSupply());
+   assert(showStoredImage("slot") == 0 && fullCalls == 0 && attemptedWindows.size() == 5);
+}
+#endif
+
 int main() {
+#ifdef EPD_TYPE_13INCH
+   testSegmentedUsbRecovery();
+#endif
+   testPowerRecovery();
+   testVbusObservation();
    reset();
    assert(showStoredImage("slot", true) == 0);
    checkCalls(true);
@@ -207,6 +379,9 @@ int main() {
       cutDuringWindow = cut;
       try { showStoredImage("slot"); assert(false); } catch (const PowerCut &) {}
       reboot();
+      assert(renderPowerDelay(ESP_RST_BROWNOUT, false) == 60);
+      reboot();
+      assert(renderPowerDelay(ESP_RST_DEEPSLEEP, true) == 0);
       assert(quartersPending() && !quarterCleanupDue());
       assert(EEPROM.read(QUARTER_PROGRESS_ADDRESS) == QUARTER_START + std::max(0, cut));
       attemptedWindows.clear();
@@ -312,5 +487,5 @@ int main() {
    renderHeartbeat(nullptr);
    assert(Serial.logCount == initialLogs + 3);
    assert(EEPROM.commits == initialCommits);
-   std::puts("PASS: persistent render recovery, completion, failure, power-cut and quiet telemetry cases.");
+   std::puts("PASS: render recovery, power-reset backoff, USB refresh selection and VBUS observations.");
 }

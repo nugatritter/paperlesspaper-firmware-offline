@@ -133,6 +133,64 @@ Versuch wird die gespeicherte Ladeeinstellung wieder angewendet. Der Failsafe
 erhält vor jedem Render ein neues Zeitbudget, damit vorherige Download-Retries
 keinen laufenden Refresh wegen Zeitablaufs abschalten.
 
+### Versorgungseinbruch beim Bildwechsel
+
+Findet die Firmware beim Start einen offenen Bildaufbau und meldet der ESP32
+`BROWNOUT`, `POWER_GLITCH` oder `POWERON`, protokolliert sie Versuch, Phase und
+Wartezeit unter `[POWER]`. Sie geht vor der Panel- und Funkinitialisierung in den
+Tiefschlaf. Das gespeicherte Bild und ein ausstehendes Akku-Bildviertel bleiben
+erhalten. Während der Pause bleiben Laden und Bewegungswecker aus. Ein weiterer
+Reset startet die Wartezeit derselben Stufe von vorn. Nach Ablauf weckt der Timer
+das Gerät für den nächsten Bildversuch.
+
+| Aufeinanderfolgende unterbrochene Bildversuche | Pause |
+| --- | --- |
+| 1 | 1 Minute |
+| 2 | 5 Minuten |
+| 3 | 15 Minuten |
+| ab 4 | 1 Stunde |
+
+Beim 13,3-Zoll-Panel wechselt ein unterbrochener Bildaufbau mit einem dieser
+Resetgründe und erkannter USB-Versorgung automatisch zum segmentierten
+Bildaufbau. Auch ein vom USB-Controller erkannter Schwellwertwechsel während
+eines mit USB begonnenen Bildversuchs aktiviert diesen Modus. Die Werkstatt
+sieht ihn in `DIAG` unter `render.weakUsbSegmented`.
+
+Nach der Wartezeit verwendet das Panel das gespeicherte Bild. Auf einen
+Konditionierungsdurchlauf folgen dieselben vier Bildviertel wie im Akkubetrieb.
+Nach einem weiteren Abbruch setzt das Panel beim ersten unbestätigten Viertel
+fort. Solange derselbe USB-Anschluss als schwach gilt, verwenden auch neue Bilder
+und manuell angeforderte Bildwechsel die Viertelsequenz. Ein unverändertes
+Serverbild nach abgeschlossener Viertelsequenz löst keinen USB-Vollrefresh aus.
+
+Wenn das Panel nach abgeschlossener Viertelsequenz bei einem Start auf Akku
+den abgezogenen USB-Anschluss bestätigt, gibt es den Vollrefresh für die nächste
+USB-Verbindung wieder frei. Erfolgt der Netzteilwechsel bei ausgeschaltetem
+Gerät, kann das Panel im Viertelmodus bleiben. Beim 7-Zoll-Panel gelten die
+Wartezeiten, dessen Treiber unterstützt diese Viertelsequenz nicht.
+
+`DIAG` zeigt in `render.atBoot` und `render.lastAttempt` die Stufe unter
+`powerRetryLevel`. `powerReset` benennt den Resetgrund, wenn für diesen Versuch
+eine Pause gespeichert wurde. Ein erfolgreich abgeschlossener Versuch dokumentiert
+seine bisherige Stufe. Der nächste Bildaufbau beginnt wieder bei null.
+`POWERON` bei abgeschlossenem Bildaufbau löst keine Pause aus.
+
+Der USB-C-Controller FUSB303 merkt sich Wechsel an seinen VBUS-Schwellen. Die
+Firmware löscht das Ereignisbit vor jedem protokollierten Bildversuch und liest
+es bei dessen Abschluss zusammen mit dem USB-Status aus.
+
+| DIAG-Feld am Renderdatensatz | Bedeutung |
+| --- | --- |
+| `vbusThresholdChanged` | `true` meldet mindestens einen erkannten Schwellwertwechsel seit Versuchsbeginn. Auch An- oder Abstecken kann ihn auslösen. |
+| `vbusOkAtEnd` | `true` bedeutet, dass der USB-Controller am Versuchsende gültige VBUS-Präsenz meldete. |
+
+`null` bedeutet, dass für das jeweilige Feld kein verlässlicher Befund vorliegt,
+etwa bei älterer Firmware, einem Reset vor der Abschlussmessung oder einem
+I²C-Fehler. Bei fallender Spannung liegt die Abschaltschwelle des FUSB303
+typisch bei 3,3 V mit 10–20 ms Entprellzeit. Kürzere oder weniger tiefe Einbrüche
+können unentdeckt bleiben. Die Millivoltangaben im Renderdatensatz beziehen sich
+auf den Batterieeingang. [FUSB303-Datenblatt, Tabellen 7, 22 und 25](https://www.onsemi.com/download/data-sheet/pdf/fusb303-d.pdf)
+
 ## Konfigurierbare Werte
 
 Nicht angegebene Werte bleiben erhalten. Unbekannte Schlüssel, falsche Typen,
