@@ -49,6 +49,7 @@ class Workshop(QWidget):
         introduction.setWordWrap(True)
         layout.addWidget(introduction)
         launch = QPushButton("Werkstatt-Assistent öffnen")
+        launch.setToolTip("Geführte Einrichtung für Inventarisierung, Reservierung und Aktivierung eines Panels starten.")
         launch.setProperty("primary", True)
         layout.addWidget(launch)
         layout.addStretch()
@@ -73,28 +74,37 @@ class Workshop(QWidget):
         self.reserved_hardware = None
         self.server = QLineEdit()
         self.server.setPlaceholderText("https://192.168.51.50:8443/panel-management")
+        self.server.setToolTip("HTTPS-Adresse des Panel-Management-Dienstes einschließlich Anwendungspfad eingeben.")
         self.user = QLineEdit()
+        self.user.setToolTip("Benutzernamen des berechtigten Werkstattkontos eingeben.")
         self.password = QLineEdit()
         self.password.setEchoMode(QLineEdit.EchoMode.Password)
+        self.password.setToolTip("Passwort des Werkstattkontos eingeben; es wird nicht im Klartext angezeigt.")
         self.orders = QComboBox()
         self.orders.setPlaceholderText("Zuerst „Arbeitsliste öffnen“ wählen")
         self.orders.setEnabled(False)
+        self.orders.setToolTip("Geprüften Montageauftrag auswählen und Beamline sowie Modell abgleichen.")
         self.label_id = QLineEdit()
+        self.label_id.setToolTip("Öffentliche Panel-ID vom Geräteetikett eingeben oder QR-Code-Inhalt übernehmen.")
         self.location = QLineEdit()
         self.location.setReadOnly(True)
         self.location.setToolTip("Wird aus dem ausgewählten Auftrag übernommen. Vor der Aktivierung den tatsächlichen Montageort prüfen.")
         self.orders.currentIndexChanged.connect(self.sync_location)
         self.proof = QLineEdit()
         self.proof.setMaxLength(6)
+        self.proof.setToolTip("Sechsstelligen Prüfcode eingeben, der auf dem Paneldisplay angezeigt wird.")
         self.port_choice = QComboBox()
+        self.port_choice.setToolTip("Seriellen USB-Port des anzuschließenden Panels auswählen.")
         self.usb_setup = QWidget()
         port_row = QHBoxLayout(self.usb_setup)
         port_row.setContentsMargins(0, 0, 0, 0)
         port_row.addWidget(self.port_choice, 1)
         scan = QPushButton("Ports suchen")
+        scan.setToolTip("Verfügbare serielle USB-Ports neu erkennen.")
         scan.clicked.connect(lambda: self.scan_requested.emit())
         port_row.addWidget(scan)
         connect = QPushButton("Verbinden")
+        connect.setToolTip("USB-Konsole am gewählten Panel-Port öffnen oder bestehende Verbindung trennen.")
         connect.clicked.connect(lambda: self.connect_requested.emit(self.port_choice.currentData() or ""))
         port_row.addWidget(connect)
         self.usb_status = QLabel()
@@ -144,13 +154,38 @@ class Workshop(QWidget):
             explanation.setWordWrap(True)
             rows.addRow(explanation)
             for label, field in fields:
+                if label == "Gespeichertes Panel laden":
+                    field.setToolTip("Gespeicherte Panel-ID wählen, um ihre bekannten Angaben wieder aufzunehmen.")
+                elif label == "Auftrag":
+                    field.setToolTip("Beamline-Auftrag aus der zuvor geprüften Arbeitsliste auswählen.")
+                elif label == "Montageort aus Auftrag":
+                    field.setToolTip("Wird aus dem gewählten Auftrag übernommen; den tatsächlichen Montageort vor Aktivierung prüfen.")
                 rows.addRow(label, field)
             for action_index, (label, action) in enumerate(actions):
                 if step_index == 4 and action_index == 2:
                     maintenance = QPushButton("Wartung und Schlüsselwechsel anzeigen")
+                    maintenance.setToolTip("Zusätzliche Aktionen für bereits eingerichtete Panels einblenden.")
                     maintenance.setCheckable(True)
                     rows.addRow(maintenance)
                 button = QPushButton(label)
+                action_hints = {
+                    "Arbeitsliste öffnen": "CSV- oder JSON-Arbeitsliste auswählen und vom Verwaltungsdienst prüfen lassen.",
+                    "Vorschau übernehmen": "Geprüfte Aufträge in die Werkstattverwaltung übernehmen.",
+                    "USB-Gerät inventarisieren": "USB-Panel-ID auslesen und mit Etikett sowie Inventar vergleichen.",
+                    "Gerät reservieren": "Das geprüfte Panel vorläufig dem gewählten Montageauftrag zuordnen.",
+                    "Gerätekonto einrichten": "Persönlichen Panel-Zugang erzeugen und sicher über USB übertragen.",
+                    "Mit vorhandenem Gerätekonto zum Prüfschild": "Bei bestehendem Gerätekonto direkt mit dem Abruf des Prüfschilds fortfahren.",
+                    "Zweitschlüssel übertragen": "Einen vorbereiteten zweiten Geräteschlüssel per USB übertragen.",
+                    "Werkstattzeit über USB übertragen": "Die aktuelle Werkstattzeit für die lokale Paneluhr übertragen.",
+                    "Prüfschild am Panel abrufen": "Panel zum Abruf des Prüfschilds auffordern; den sechsstelligen Code am Display ablesen.",
+                    "Prüfschild ist sichtbar · zur Montage": "Bestätigen, dass das Prüfschild sichtbar ist, und zur Montageprüfung wechseln.",
+                    "Standort aktivieren": "Zuordnung nach Prüfung von Etikett, Beamline, Montageort und Displaycode aktivieren.",
+                    "Schildeditor für die Freigabe öffnen": "Panel-Manager öffnen, um das reguläre Schild der Beamline freizugeben.",
+                    "Editor-Link für privates Fenster kopieren": "Editor-Link kopieren, damit er in einem privaten Browserfenster geöffnet werden kann.",
+                    "Weiteres Panel einrichten": "Den Assistenten für die Einrichtung eines weiteren Panels zurücksetzen.",
+                    "Assistent schließen": "Werkstatt-Assistent schließen.",
+                }
+                button.setToolTip(action_hints.get(label, instructions))
                 button.setProperty("primary", action_index == 0)
                 if step_index == 4 and action_index >= 2:
                     button.hide()
@@ -166,9 +201,11 @@ class Workshop(QWidget):
             self.pages.addWidget(page)
         controls = QHBoxLayout()
         self.back = QPushButton("Zurück")
+        self.back.setToolTip("Zum vorherigen Schritt des Werkstatt-Assistenten wechseln.")
         self.back.clicked.connect(self.previous_step)
         controls.addWidget(self.back)
         self.release = QPushButton("Reservierung aufheben …")
+        self.release.setToolTip("Vorläufige Reservierung aufheben; die bisherige Standortzuordnung bleibt bestehen.")
         self.release.clicked.connect(self.cancel)
         controls.addWidget(self.release)
         form_layout.addLayout(controls)
@@ -178,6 +215,7 @@ class Workshop(QWidget):
         self.result.setProperty("role", "note")
         dialog_layout.addWidget(self.result)
         self.cancel_wait = QPushButton("Warten auf USB abbrechen")
+        self.cancel_wait.setToolTip("Den laufenden Warteschritt abbrechen, während auf eine USB-Antwort gewartet wird.")
         self.cancel_wait.clicked.connect(self.cancel_inventory_wait)
         self.cancel_wait.hide()
         dialog_layout.addWidget(self.cancel_wait)

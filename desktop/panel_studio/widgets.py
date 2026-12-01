@@ -142,7 +142,9 @@ class Dashboard(QWidget):
         self.sample_label = label("Für aktuelle Messwerte „Jetzt abfragen“ wählen.", "muted", True)
         actions.addWidget(self.sample_label, 1)
         self.refresh_button = button("Jetzt abfragen", self.refresh_requested.emit, True)
+        self.refresh_button.setToolTip("Diagnosewerte des verbundenen Panels über USB abfragen.")
         self.export_button = button("JSON exportieren", self.export_requested.emit)
+        self.export_button.setToolTip("Die zuletzt ausgelesenen Diagnosewerte als JSON-Datei speichern.")
         actions.addWidget(self.refresh_button)
         actions.addWidget(self.export_button)
         layout.addLayout(actions)
@@ -168,18 +170,23 @@ class Dashboard(QWidget):
         details_layout = QVBoxLayout(details)
         self.search = QLineEdit()
         self.search.setPlaceholderText("Diagnose durchsuchen … z. B. heap, rotation, http")
+        self.search.setToolTip("Diagnosebaum nach Feldnamen oder Werten filtern.")
         self.search.textChanged.connect(self.filter_tree)
         details_layout.addWidget(self.search)
         self.tree = QTreeWidget()
         self.tree.setHeaderLabels(["Eigenschaft", "Wert"])
+        self.tree.setToolTip("Vollständige Diagnosewerte des zuletzt abgefragten Panels.")
         self.tree.setColumnWidth(0, 330)
         self.tree.setAlternatingRowColors(True)
         details_layout.addWidget(self.tree)
         self.raw = QPlainTextEdit()
         self.raw.setReadOnly(True)
+        self.raw.setToolTip("Rohdaten der Diagnose als formatiertes JSON anzeigen.")
         self.raw.setProperty("code", True)
         tabs.addTab(details, "Alle Diagnosewerte")
         tabs.addTab(self.raw, "JSON")
+        tabs.setTabToolTip(0, "Diagnosewerte als durchsuchbaren Eigenschaftsbaum anzeigen.")
+        tabs.setTabToolTip(1, "Dieselbe Diagnose als formatiertes JSON anzeigen.")
         layout.addWidget(tabs, 1)
 
     def clear(self) -> None:
@@ -261,11 +268,14 @@ class PasswordField(QWidget):
         row.setContentsMargins(0, 0, 0, 0)
         self.mode = QComboBox()
         self.mode.addItems(["Beibehalten", "Ersetzen", "Löschen"])
+        self.mode.setToolTip("Passwort unverändert lassen, durch die Eingabe ersetzen oder dauerhaft löschen.")
         self.edit = QLineEdit()
         self.edit.setEchoMode(QLineEdit.EchoMode.Password)
         self.edit.setEnabled(False)
         self.edit.setPlaceholderText("Nicht auslesbar")
+        self.edit.setToolTip("Neues Passwort eingeben. Gespeicherte Passwörter können nicht ausgelesen werden.")
         self.show = button("Zeigen")
+        self.show.setToolTip("Passworteingabe vorübergehend lesbar anzeigen oder wieder verbergen.")
         self.show.setCheckable(True)
         self.show.setMaximumWidth(65)
         self.show.toggled.connect(lambda checked: self.edit.setEchoMode(QLineEdit.EchoMode.Normal if checked else QLineEdit.EchoMode.Password))
@@ -309,8 +319,11 @@ class ConfigEditor(QWidget):
         self.message = label("Zuerst mit dem Panel verbinden und Einstellungen auslesen.", "muted", True)
         actions.addWidget(self.message, 1)
         self.reload_button = button("Neu auslesen", self.reload_requested.emit)
+        self.reload_button.setToolTip("Gespeicherte Panel-Einstellungen erneut über USB laden; lokale Änderungen werden verworfen.")
         self.import_button = button("Importieren", self.import_requested.emit)
+        self.import_button.setToolTip("Einstellungen aus einer JSON-Datei ins Formular laden, ohne sie ans Panel zu senden.")
         self.export_button = button("Exportieren", self.export_requested.emit)
+        self.export_button.setToolTip("Einstellungen aus dem Formular als JSON-Datei speichern.")
         actions.addWidget(self.reload_button)
         actions.addWidget(self.import_button)
         actions.addWidget(self.export_button)
@@ -346,6 +359,7 @@ class ConfigEditor(QWidget):
         footer = QHBoxLayout()
         footer.addWidget(label("Speichern übernimmt die Werte dauerhaft. „Bild aktualisieren“ startet den Bildablauf; „Forced refresh image“ rendert das gespeicherte Bild ohne Serverabruf.", "muted", True), 1)
         self.save_button = button("Änderungen speichern", self.save_requested.emit, True)
+        self.save_button.setToolTip("Nur geänderte und validierte Werte an das verbundene Panel übertragen.")
         footer.addWidget(self.save_button)
         layout.addLayout(footer)
         self.fields["autoRotation"].toggled.connect(self._rotation_changed)
@@ -353,12 +367,32 @@ class ConfigEditor(QWidget):
         self._rotation_changed()
 
     def _field(self, key):
+        descriptions = {
+            "wifiSsid": "WLAN-Netzwerkname (SSID) des Panels eingeben.",
+            "wifiPassword": "WLAN-Passwort des Panels ersetzen oder löschen; gespeicherte Passwörter können nicht ausgelesen werden.",
+            "downloadUrl": "Vollständige URL des Bildservers eingeben. Leer lassen, wenn kein Serverbild abgerufen werden soll.",
+            "httpAuthUser": "Benutzernamen für HTTP-Bildabrufe eingeben; leer entfernt den gespeicherten Wert.",
+            "httpAuthPassword": "HTTP-Passwort für den Bildabruf ersetzen oder löschen; gespeicherte Passwörter können nicht ausgelesen werden.",
+            "settingsUrl": "Optionale URL für Fernkonfiguration eingeben; leer deaktiviert diesen Abruf.",
+            "timeout": "Abrufintervall in Sekunden festlegen: 60 Sekunden bis 30 Tage.",
+            "imageMode": "Festlegen, ob das Bild aus dem BLE-Speicher oder von der Bild-URL geladen wird.",
+            "manualOrientation": "Bei deaktivierter automatischer Ausrichtung die Landschaftslage des Panels wählen.",
+            "autoRotation": "Ausrichtung automatisch anhand des Sensors einstellen.",
+            "motionWakeup": "Panel bei erkannter Bewegung zusätzlich zum Timer aufwecken.",
+            "showBatteryWarning": "Hinweis auf niedrigen Akkustand auf dem Panel anzeigen.",
+            "showWifiWarning": "Hinweis auf eine fehlende WLAN-Verbindung auf dem Panel anzeigen.",
+            "requireImageDigest": "Bild nur anzeigen, wenn der Server den erwarteten Integritätsnachweis liefert.",
+            "chargerMode": "Ladefunktion für geeignete wiederaufladbare Akkus aktivieren; nicht für Einwegbatterien verwenden.",
+        }
         if key in PASSWORD_KEYS:
             field = PasswordField()
+            field.setToolTip("Passwortmodus wählen: beibehalten, ersetzen oder gespeichertes Passwort löschen.")
+            field.mode.setToolTip(descriptions.get(key, "Passwortmodus wählen: beibehalten, ersetzen oder gespeichertes Passwort löschen."))
+            field.edit.setToolTip("Neues WLAN- oder HTTP-Passwort eingeben. Das gespeicherte Passwort wird nicht angezeigt.")
             field.changed.connect(self._changed)
         elif key in STRING_LIMITS:
             field = QLineEdit()
-            field.setToolTip(f"Maximal {STRING_LIMITS[key]} UTF-8-Bytes; leer löscht den Wert.")
+            field.setToolTip(descriptions.get(key, "Wert eingeben.") + f" Maximal {STRING_LIMITS[key]} UTF-8-Bytes; leer löscht den Wert.")
             if key.endswith("Url"):
                 field.setPlaceholderText("https://…" if key == "downloadUrl" else "Optional · leer deaktiviert Fernkonfiguration")
             field.textChanged.connect(self._changed)
@@ -368,7 +402,7 @@ class ConfigEditor(QWidget):
             field.setValue(3600)
             field.setSuffix(" Sekunden")
             field.valueChanged.connect(self._changed)
-            field.setToolTip("60 Sekunden bis 30 Tage. 900 = 15 Minuten; 3600 = 1 Stunde.")
+            field.setToolTip(descriptions[key] + " 900 = 15 Minuten; 3600 = 1 Stunde.")
         elif key in {"imageMode", "manualOrientation"}:
             field = QComboBox()
             if key == "imageMode":
@@ -377,14 +411,14 @@ class ConfigEditor(QWidget):
             else:
                 field.addItem("Standard-Landschaftslage", 0)
                 field.addItem("Gegenüberliegende Landschaftslage (180°)", 1)
+            field.setToolTip(descriptions[key])
             field.currentIndexChanged.connect(self._changed)
         else:
             field = QCheckBox("Aktiviert")
             field.toggled.connect(self._changed)
             if key == "chargerMode":
                 field.setText("Nur für wiederaufladbare Akkus")
-            if key == "requireImageDigest":
-                field.setToolTip("Der Bildserver muss den von der Firmware erwarteten Integritätsnachweis liefern.")
+            field.setToolTip(descriptions[key])
         return field
 
     def _changed(self) -> None:
@@ -500,18 +534,26 @@ class LogViewer(QWidget):
         tools = QHBoxLayout()
         self.category = QComboBox()
         self.category.addItems(["Alle", "RX", "TX", "JSON", "SYSTEM", "BUILD"])
+        self.category.setToolTip("Konsolenmeldungen nach Richtung oder Nachrichtentyp filtern.")
         self.search = QLineEdit()
         self.search.setPlaceholderText("Log filtern …")
+        self.search.setToolTip("Konsolenprotokoll nach Text durchsuchen.")
         self.follow = QCheckBox("Zum Ende scrollen")
+        self.follow.setToolTip("Neue Meldungen automatisch anzeigen, indem die Ansicht am Protokollende bleibt.")
         self.follow.setChecked(True)
         tools.addWidget(self.category)
         tools.addWidget(self.search, 1)
         tools.addWidget(self.follow)
-        tools.addWidget(button("Exportieren", self.export_requested.emit))
-        tools.addWidget(button("Leeren", self.clear))
+        export_button = button("Exportieren", self.export_requested.emit)
+        export_button.setToolTip("Alle gespeicherten Konsolenmeldungen in eine Datei exportieren.")
+        clear_button = button("Leeren", self.clear)
+        clear_button.setToolTip("Angezeigte und gespeicherte Konsolenmeldungen aus dieser Sitzung entfernen.")
+        tools.addWidget(export_button)
+        tools.addWidget(clear_button)
         layout.addLayout(tools)
         self.text = QPlainTextEdit()
         self.text.setReadOnly(True)
+        self.text.setToolTip("Serielle Konsolenmeldungen der aktuellen Sitzung anzeigen.")
         self.text.setProperty("code", True)
         self.text.document().setMaximumBlockCount(5000)
         layout.addWidget(self.text, 1)
