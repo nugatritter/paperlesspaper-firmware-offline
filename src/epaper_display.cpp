@@ -4,7 +4,7 @@
 #include <Arduino.h>
 #include <SerialFlash.h>
 #include <WiFi.h>
-#include <qrcode.h>
+#include <QRCode/src/qrcode.h>
 #include <memory>
 
 // Externs from main.cpp

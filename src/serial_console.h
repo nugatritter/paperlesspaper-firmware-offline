@@ -137,8 +137,8 @@ static void appendSerialDiagnostics(JsonDocument &reply) {
    system["resetReason"] = static_cast<int>(esp_reset_reason());
    system["resetReasonName"] = resetReasonName(esp_reset_reason());
    system["wakeupCause"] = static_cast<int>(esp_sleep_get_wakeup_cause());
-   const char *wakeNames[] = {"reset", "power-on-or-reset-pin", "motion", "timer"};
-   system["wakeup"] = wakeNames[static_cast<unsigned>(systemData.wakeupCause) % 4];
+   const char *wakeNames[] = {"reset", "power-on-or-reset-pin", "motion", "timer", "usb-restored"};
+   system["wakeup"] = wakeNames[static_cast<unsigned>(systemData.wakeupCause)];
    system["chip"] = ESP.getChipModel();
    system["chipRevision"] = ESP.getChipRevision();
    system["cpuMHz"] = ESP.getCpuFreqMHz();

@@ -142,7 +142,7 @@ def validate_project(project: Path):
     section = f"env:{ENVIRONMENT}"
     flags = " ".join(config.get(section, "build_flags", []))
     if (config.get(section, "board", "") != "esp32-c6-devkitm-1"
-            or config.get(section, "framework", []) != ["arduino"]
+            or set(config.get(section, "framework", [])) not in ({"arduino"}, {"arduino", "espidf"})
             or not re.search(r"(?:^|\s)-DEPD_TYPE_13INCH(?:\s|$|=1(?:\s|$))", flags)
             or "EPD_TYPE_7INCH" in flags
             or any("EPD_TYPE" in flag for flag in config.get(section, "build_unflags", []))):

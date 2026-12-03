@@ -10,6 +10,12 @@ Für das 13,3-Zoll-Panel mit ESP32-C6 und dem Spectra-6-Bildschirm EL133UF3 gibt
 
 Alle drei Umgebungen verwenden die Platinenkennung `esp32-c6-devkitm-1`, Arduino, die Compileroption `-DEPD_TYPE_13INCH` und dieselbe Partitionstabelle. `pio run` erstellt ohne weitere Optionen `epd13-managed`. Für die ältere Offline-Variante ausdrücklich `pio run -e epd13` wählen. Für das kleinere Panel gibt es außerdem `epd7-managed`. [PlatformIO-Konfiguration](platformio.ini) · [Partitionsaufteilung](part.csv)
 
+## Wiederanlauf nach einem USB-Stromausfall
+
+Beim batteriegepufferten 13,3-Zoll-Panel prüft der Low-Power-Kern im normalen Tiefschlaf alle zehn Sekunden den USB-Status des FUSB303. Hat er den Ausfall erfasst, weckt die nächste gültige USB-Versorgung den Hauptprozessor. Das eingerichtete Panel beginnt unmittelbar mit seinem normalen Bildablauf einschließlich der konfigurierten Serverabrufe. Die Verbindung zum WLAN und die Antwort des Servers benötigen zusätzliche Zeit. Ein Ausfall, der vollständig zwischen zwei Abfragen liegt, kann unbemerkt bleiben.
+
+Für den Gerätetest das konfigurierte Panel mit eingesetzten Batterien in den Tiefschlaf gehen lassen, USB für mindestens 30 Sekunden trennen und ohne Tastendruck wieder anschließen. Im seriellen Protokoll den Eintrag `[WAKE] USB power restored` prüfen und den ersten erfolgreichen Abruf im Serverprotokoll mit dem Zeitpunkt des Anschließens vergleichen. Ein Gegenversuch beginnt mit dem Panel im Batteriebetrieb und sichtbarem USB-Hinweis. Dauerhaft angeschlossenes USB darf keine zusätzlichen Abrufe im Zehnsekundentakt auslösen.
+
 ## Arbeitsverzeichnis und Voraussetzungen
 
 Wer das Projekt zum ersten Mal herunterlädt, muss das Git-Submodul mit der Firmware einbeziehen. Ist bereits eine vollständige Arbeitskopie vorhanden, genügt der Wechsel nach `paperlesspaper-firmware-offline`.
@@ -23,7 +29,7 @@ PlatformIO speichert die erzeugten Dateien vorübergehend unter `.pio/build/`. �
 
 Alle folgenden Befehlsblöcke beginnen im Firmwareverzeichnis. Git muss über den Suchpfad `PATH` erreichbar sein. Beim ersten Lauf lädt PlatformIO die ESP32-Plattform, die Übersetzungswerkzeuge und die C++-Bibliotheken aus dem Internet. Für die Plattform ist Version `55.03.37` vorgegeben. Bei den Git-Bibliotheken GxEPD2 und SerialFlash ist kein bestimmter Änderungsstand festgelegt. Für den Standardbuild zeigt `pio pkg list -e epd13-managed` die tatsächlich verwendeten Versionen an. [PlatformIO-Konfiguration](platformio.ini)
 
-Panel Studio benötigt Python ab Version 3.10 mit `venv`. Die Startskripte richten die virtuelle Python-Umgebung unter `desktop/.venv` ein. Zum Installieren der Pakete sowie zum Erstellen und Prüfen der Firmware denselben Python-Interpreter verwenden. Zu den benötigten Paketen gehören PlatformIO Core (`>=6.1.19,<7`), esptool, pyserial, PySide6-Essentials sowie `littlefs-python` und `fatfs-ng` für die ESP32-Plattform. [Python-Abhängigkeiten](desktop/requirements.txt) · [Panel Studio](desktop/README.md)
+Für den Firmware-Build benötigt die festgelegte PlatformIO-Plattform Python 3.10 bis 3.14 mit `venv`. Beim ersten 13,3-Zoll-Build lädt PlatformIO zusätzlich ESP-IDF und die Werkzeuge zum Übersetzen des Low-Power-Programms. Die Startskripte richten die virtuelle Python-Umgebung unter `desktop/.venv` ein. Zum Installieren der Pakete sowie zum Erstellen und Prüfen der Firmware denselben Python-Interpreter verwenden. Zu den benötigten Paketen gehören PlatformIO Core (`>=6.1.19,<7`), esptool, pyserial, PySide6-Essentials sowie `littlefs-python` und `fatfs-ng` für die ESP32-Plattform. [Python-Abhängigkeiten](desktop/requirements.txt) · [Panel Studio](desktop/README.md)
 
 ## Firmware unter Linux und macOS erstellen und übertragen
 

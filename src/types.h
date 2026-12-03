@@ -26,6 +26,7 @@ typedef enum
    BUTTON = 1,
    MOTION = 2,
    TIMER = 3,
+   USB_RESTORED = 4,
 } wakeup_reason_t;
 
 enum DisplayInfoKey

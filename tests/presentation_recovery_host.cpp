@@ -9,6 +9,7 @@
 #include <string>
 #include <vector>
 #include "render_journal.h"
+#include "usb_power_status.h"
 using std::min;
 using String = std::string;
 constexpr uint8_t DISPLAY_PICTURE = 0;
@@ -22,7 +23,9 @@ bool hasBacking = true;
 int warningCalls = 0;
 enum esp_reset_reason_t { ESP_RST_POWERON = 1, ESP_RST_SW = 3, ESP_RST_DEEPSLEEP = 8,
                           ESP_RST_BROWNOUT = 9, ESP_RST_PWR_GLITCH = 14 };
-constexpr int USBC_ADDR = 0x21;
+#ifdef EPD_TYPE_13INCH
+bool observedUsbLoss;
+#endif
 bool vbusEventArmed;
 struct {
    uint8_t address, data;
@@ -154,6 +157,9 @@ bool renderStoredBatteryStep(int step) {
 
 void reset(uint8_t presentation = DISPLAY_ERROR_OVERLAY) {
    Wire = {};
+#ifdef EPD_TYPE_13INCH
+   observedUsbLoss = false;
+#endif
    vbusDipBeforeCommand = false;
    attemptedWindows.clear();
    cutDuringWindow = dischargeAfterStep = failCheckpointAfterStep = -2;
@@ -233,6 +239,11 @@ void testPowerRecovery() {
 
 void testVbusObservation() {
    reset();
+#ifdef EPD_TYPE_13INCH
+   Wire.failStatus = true;
+   assert(!usbCheckConnect() && !observedUsbLoss);
+   Wire.failStatus = false;
+#endif
    Wire.latched = 0x30;
    assert(beginImageRender(DISPLAY_PICTURE));
    assert(Wire.latched == 0x20);
@@ -246,6 +257,9 @@ void testVbusObservation() {
 
    usbPower = false;
    assert(beginImageRender(DISPLAY_PICTURE));
+#ifdef EPD_TYPE_13INCH
+   assert(observedUsbLoss);
+#endif
    assert(finishImageRender(-1) < 0);
    assert(renderJournal.usbObservation == (VbusChangeKnown | VbusStatusKnown));
    Wire.failClear = true;

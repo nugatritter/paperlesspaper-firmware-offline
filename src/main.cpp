@@ -12,7 +12,9 @@
 #include "Adafruit_GFX.h"
 #include "EEPROM.h"
 #include "SPIFFS.h"
+#if !defined(EPD_TYPE_13INCH) || !defined(PANEL_TRUST_CONFIG)
 #include "SdFat.h"
+#endif
 #include "Ticker.h"
 #include "driver/rtc_io.h"
 #include "kxtj3-1057.h"
@@ -40,6 +42,10 @@
 #include "epaper_display.h"
 #ifdef EPD_TYPE_13INCH
 #include "epaper_partial_13.h"
+#endif
+#include "usb_power_status.h"
+#ifdef EPD_TYPE_13INCH
+#include "usb_power_wake.h"
 #endif
 #include "types.h"
 #include "serial_line.h"
@@ -86,7 +92,6 @@
 #define I2C_SCL_PIN 7
 #define INT_PIN 0
 #define ACC_ADDR 0x0E
-#define USBC_ADDR 0x21
 
 // Pins Periphery
 #define LED_PIN 14
@@ -215,14 +220,20 @@ SerialFlashFile saveFile;
 SerialFlashFile rawOutFile;
 SerialFlashFile jpgInFile;
 SerialFlashFile bleFile;
+#if !defined(EPD_TYPE_13INCH) || !defined(PANEL_TRUST_CONFIG)
 SdFs sd;
+bool sdInit();
+#endif
 RTC_DATA_ATTR timeval previousWakeup = timeval{.tv_sec = 0, .tv_usec = 0};
 RTC_DATA_ATTR uint8_t failedUpdates = 0;
 JPEGDEC jpeg;
 
 NimBLECharacteristic *wifiConnectedCharacteristic;
 NimBLECharacteristic *wifiInfoCharacteristic;
+#ifndef PANEL_TRUST_CONFIG
 NimBLECharacteristic *wifiScanCharacteristic;
+volatile bool wifiScanRequested = false;
+#endif
 NimBLECharacteristic *systemInfoCharacteristic;
 
 NimBLEAdvertising *pAdvertising;
@@ -302,13 +313,15 @@ bool bleProtocolV2 = false;
 uint16_t blePeerMtu = 247;
 unsigned long lastDisconnectTime = 0;
 volatile unsigned long bleLastActivity = 0;
-volatile bool wifiScanRequested = false;
 bool periodicLedIsOn = false;
 bool downloadStart = true;
 volatile bool applyPending = false;
 volatile bool applyInProgress = false; // the display is being refreshed from the picture slot
 bool bleDisplayBusy = false;           // an upload START was refused for that reason
 bool batteryEmpty = false;
+#ifdef EPD_TYPE_13INCH
+static bool observedUsbLoss = false;
+#endif
 bool bleImageApplied = false;
 volatile bool forceExitSetup = false;
 volatile bool forceStoredImageRefresh = false;
@@ -405,7 +418,6 @@ bool resetAll(bool resetWifi);
 wakeup_reason_t getWakeupReason();
 void runSetupMode();
 int processHttpDownload();
-bool sdInit(void);
 void accUpdateOrient();
 
 uint32_t calcCRC32(const uint8_t *data, size_t len) {
@@ -1387,7 +1399,9 @@ bool powerSupplyDisplay(bool enable) {
       if (enable) {
          Serial.printf("[POWER] Supply ON\n");
          delay(100);
+#ifndef PANEL_TRUST_CONFIG
          sdInit();
+#endif
       }
       return true;
    }
@@ -1753,6 +1767,8 @@ void addTelemetryHeaders(HTTPClient &http) {
       wakeup = "motion";
    else if (systemData.wakeupCause == wakeup_reason_t::TIMER)
       wakeup = "timer";
+   else if (systemData.wakeupCause == wakeup_reason_t::USB_RESTORED)
+      wakeup = "usb-restored";
    http.addHeader("X-OpenPaper-Wakeup", wakeup);
    http.addHeader("X-OpenPaper-WiFi-RSSI", String(WiFi.RSSI()));
    if (systemData.deviceOrientation >= 0) // -1: the sensor gave no valid reading
@@ -3104,6 +3120,7 @@ static void initializeTransitionImageSlotB() {
                  slotB.getFlashAddress(), slotB.size(), backupStart);
 }
 
+#if !defined(EPD_TYPE_13INCH) || !defined(PANEL_TRUST_CONFIG)
 void sdTest() {
    // Test read/write
    FsFile testFile;
@@ -3174,6 +3191,7 @@ bool sdInit() {
    }
    return false;
 }
+#endif
 
 static bool isRetryableImageRequestFailure(int result) {
    if (result == DL_REQUEST_FAILED || result == DL_INCOMPLETE)
@@ -3268,10 +3286,12 @@ void gotToDeepSleep(int wakeuptimeout, bool showScreen, bool motionWake) {
       accIntSet(0);
    }
    waitDisplayComplete(false);
+#if !defined(EPD_TYPE_13INCH) || !defined(PANEL_TRUST_CONFIG)
    if (wakeuptimeout <= 0 && showScreen) {
       displayTurnOn();
       waitDisplayComplete(true);
    }
+#endif
    ledBlink(0, false);
    delay(5);
    display.hibernate();
@@ -3292,6 +3312,13 @@ void gotToDeepSleep(int wakeuptimeout, bool showScreen, bool motionWake) {
    pinMode(SCK_PIN, INPUT);
    pinMode(MOSI_PIN, INPUT);
    pinMode(MISO_PIN, INPUT);
+#ifdef EPD_TYPE_13INCH
+   // Sample before releasing Wire; the LP core watches for loss even if USB is present now.
+   if (!settings.sleepDisabled) {
+      usbCheckConnect();
+      Wire.end();
+   }
+#endif
    pinMode(I2C_SDA_PIN, INPUT);
    pinMode(I2C_SCL_PIN, INPUT);
    pinMode(BAT_VOLT_EN_PIN, INPUT);
@@ -3318,6 +3345,9 @@ void gotToDeepSleep(int wakeuptimeout, bool showScreen, bool motionWake) {
       rtc_gpio_pulldown_en(GPIO_NUM_0);
       rtc_gpio_pullup_dis(GPIO_NUM_0);
    }
+#ifdef EPD_TYPE_13INCH
+   startUsbPowerWatch(observedUsbLoss);
+#endif
    esp_deep_sleep_start();
    ESP.restart(); // will never reach in deep sleep
 }
@@ -3395,6 +3425,12 @@ wakeup_reason_t getWakeupReason() {
       Serial.println("[WAKE] Power-on or reset-pin event; a button press cannot be distinguished from a supply interruption.");
       return wakeup_reason_t::BUTTON;
    }
+#ifdef EPD_TYPE_13INCH
+   if (esp_sleep_get_wakeup_causes() & BIT(ESP_SLEEP_WAKEUP_ULP)) {
+      Serial.println("[WAKE] USB power restored");
+      return wakeup_reason_t::USB_RESTORED;
+   }
+#endif
    if (wakeupReason == esp_sleep_wakeup_cause_t::ESP_SLEEP_WAKEUP_EXT1) {
       Serial.printf("[WAKE] Got Motion Wakeup\n");
       return wakeup_reason_t::MOTION;
@@ -3424,7 +3460,6 @@ bool usbInit() {
    }
 }
 
-constexpr uint8_t FUSB_STATUS = 0x11;
 constexpr uint8_t FUSB_INTERRUPT = 0x14;
 constexpr uint8_t FUSB_I_VBUS_CHG = 0x10;
 
@@ -3435,12 +3470,13 @@ static int readUsbRegister(uint8_t address) {
    return Wire.read();
 }
 
-static bool validVbus(int status) {
-   return status >= 0 && (status & 0x48) == 0x08; // VBUSOK set, VSAFE0V clear.
-}
-
 bool usbCheckConnect() {
-   return validVbus(readUsbRegister(FUSB_STATUS));
+   const int status = readUsbRegister(FUSB_STATUS);
+   const bool powered = validVbus(status);
+#ifdef EPD_TYPE_13INCH
+   if (status >= 0 && !powered) observedUsbLoss = true;
+#endif
+   return powered;
 }
 
 #ifdef EPD_TYPE_13INCH
@@ -4249,6 +4285,7 @@ void runSetupMode() {
 #endif
       bool isBleTransferActive = (bool)bleFile || fwUpdateInProgress;
 
+#ifndef PANEL_TRUST_CONFIG
       if (!isBleTransferActive && wifiScanRequested) {
          wifiScanRequested = false;
          Serial.println("[NETWORK] WiFi Scan requested via BLE, starting...");
@@ -4277,6 +4314,7 @@ void runSetupMode() {
          }
          Serial.println("[NETWORK] Scan completed and notified.");
       }
+#endif
 
       if (pServer && pServer->getConnectedCount() > 0) {
          if (!bleWasConnected) {
@@ -4801,6 +4839,9 @@ void setup() {
 #else
    digitalWrite(BAT_VOLT_EN_PIN, LOW);
 #endif
+#ifdef EPD_TYPE_13INCH
+   stopUsbPowerWatch();
+#endif
    Wire.begin(I2C_SDA_PIN, I2C_SCL_PIN);
    pinMode(LED_PIN, OUTPUT);
    digitalWrite(LED_PIN, LOW);
@@ -4931,7 +4972,8 @@ void setup() {
    // test(); //-----------------test---------please remove
 #endif
 
-   if ((buttonWake || systemData.usbConnected) && !settings.skipSetupMode && !batteryEmpty) {
+   if ((buttonWake || systemData.usbConnected) && systemData.wakeupCause != wakeup_reason_t::USB_RESTORED &&
+       !settings.skipSetupMode && !batteryEmpty) {
       tickerFailsave.detach();
       BleInit(CLIENT_ID, true);
       // updateDisplayAsync("connect_bt");

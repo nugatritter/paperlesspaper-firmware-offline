@@ -1,5 +1,5 @@
 // Included by the managed epd13 image service.
-#include <qrcode.h>
+#include <QRCode/src/qrcode.h>
 #include <mbedtls/md.h>
 
 namespace localPicture {
