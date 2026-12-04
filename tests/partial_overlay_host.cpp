@@ -76,6 +76,9 @@ public:
    std::vector<uint8_t> data;
    uint32_t position = 0;
    bool shortRead = false;
+   explicit operator bool() const { return !data.empty(); }
+   uint32_t size() const { return data.size(); }
+   void close() {}
    void seek(uint32_t offset) { assert(!panelTouched || streamingStrips); position = offset; }
    uint32_t read(uint8_t *destination, uint32_t count) {
       assert(!panelTouched || streamingStrips);
@@ -152,6 +155,20 @@ SerialFlashFile imageFixture(int offset) {
          image.data[offset + y * 600 + x / 2] = (sourceColor(x, y) << 4) | sourceColor(x + 1, y);
    return image;
 }
+// Build mixed physical pages independently of the production reader.
+SerialFlashFile encodeFixture(SerialFlashFile file) {
+   StoredPictureHeader header{};
+   header.initialize(file.size());
+   for (uint32_t pos = 0; pos < file.size(); ++pos) {
+      const uint32_t page = pos / storedPicturePageSize;
+      if (page % 3 == 1) continue;
+      if (pos % storedPicturePageSize == 0) header.setPageInverted(page);
+      file.data[pos] ^= 0xff;
+   }
+   header.seal();
+   file.data.insert(file.data.begin(), header.bytes, header.bytes + sizeof(header.bytes));
+   return file;
+}
 void checkPixels(const ImageWrite &write, bool rotated, int maskLeft, GFXcanvas1 &text, GFXcanvas1 &background, bool overlay,
                  int maskTop = 24) {
    for (int y = 0; y < write.height; y++) {
@@ -165,12 +182,52 @@ void checkPixels(const ImageWrite &write, bool rotated, int maskLeft, GFXcanvas1
       }
    }
 }
+void checkStoredPictures() {
+   reset();
+   SerialFlashFile logical;
+   logical.data.resize(1293);
+   for (uint32_t i = 0; i < logical.size(); ++i) logical.data[i] = uint8_t(i * 19);
+   const auto encoded = encodeFixture(logical);
+   for (bool useEncoding : {false, true}) {
+      auto physical = useEncoding ? encoded : logical;
+      physical.position = 730;
+      StoredPictureFile file(physical);
+      assert(file && file.isEncoded() == useEncoding && file.size() == logical.size());
+      uint8_t buffer[805];
+      assert(file.read(buffer, sizeof(buffer)) == sizeof(buffer));
+      assert(!memcmp(buffer, logical.data.data(), sizeof(buffer)));
+      file.seek(255);
+      assert(file.read(buffer, sizeof(buffer)) == sizeof(buffer));
+      assert(!memcmp(buffer, logical.data.data() + 255, sizeof(buffer)));
+      file.seek(logical.size() - 3);
+      assert(file.read(buffer, UINT32_MAX) == 3 && !memcmp(buffer, logical.data.data() + logical.size() - 3, 3));
+      file.seek(UINT32_MAX);
+      assert(file.read(buffer, 1) == 0);
+      file.close();
+      assert(!file);
+   }
+   for (size_t damagedByte : {8, 12, 16, 511}) {
+      auto damaged = encoded;
+      damaged.data[damagedByte] ^= 0x01;
+      assert(!StoredPictureFile(damaged));
+   }
+   for (uint32_t i = 0; i < sizeof(storedPictureMagic); ++i) {
+      auto damaged = encoded;
+      damaged.data[i] ^= 0x80;
+      assert(!StoredPictureFile(damaged));
+   }
+   auto truncated = encoded;
+   truncated.data.resize(truncated.size() - 1);
+   assert(!StoredPictureFile(truncated));
+}
 int main() {
+   checkStoredPictures();
    int cases = 0;
    for (bool showOverlay : {false, true}) for (bool rotated : {false, true})
-   for (int offset : {0, 118}) for (int maskLeft : {24, 1112}) {
+   for (int offset : {0, 118}) for (int maskLeft : {24, 1112}) for (bool encoded : {false, true}) {
       reset();
-      auto image = imageFixture(offset);
+      auto physical = imageFixture(offset);
+      StoredPictureFile image(encoded ? encodeFixture(physical) : physical);
       GFXcanvas1 text(64, 640), background(64, 640);
       background.fillRect(12, 8, 32, 564, 1);
       background.drawPixel(20, 20, 0);
@@ -197,11 +254,12 @@ int main() {
    }
    for (int failure : {0, 1, 2, 3}) {
       reset();
-      auto image = imageFixture(0);
+      auto physical = imageFixture(0);
       GFXcanvas1 text(64, 640), background(64, 640);
       if (failure != 0) background.fillRect(12, 8, 32, 564, 1);
-      if (failure == 1) image.shortRead = true;
-      if (failure == 2) std::fill(image.data.begin(), image.data.end(), 0x44);
+      if (failure == 1) physical.shortRead = true;
+      if (failure == 2) std::fill(physical.data.begin(), physical.data.end(), 0x44);
+      StoredPictureFile image(physical);
       if (failure == 3) hangRefresh = true;
       assert(!writeImageErrorRegion13(spi, image, 0, text, background, 1112, 24, false, true, true, false));
       if (failure != 3) assert(!panelTouched && commands.empty());
@@ -209,7 +267,7 @@ int main() {
       cases++;
    }
    reset();
-   auto image = imageFixture(0);
+   StoredPictureFile image(imageFixture(0));
    GFXcanvas1 text(64, 640), background(64, 640);
    background.drawPixel(13, 9, 1);
    assert(writeImageErrorRegion13(spi, image, 0, text, background, 1112, 24, false, false, true, false));
@@ -217,7 +275,7 @@ int main() {
    assert(commands.size() == 4 && !refreshStarted && powerOffCalls == 0);
    cases++;
    reset();
-   SerialFlashFile missingImage;
+   StoredPictureFile missingImage(SerialFlashFile{});
    text.drawPixel(13, 9, 1);
    assert(writeImageErrorRegion13(spi, missingImage, 0, text, background, 1112, 24, false, true, true, true));
    assert(display.writes.size() == 2 && display.writes[0].width == 16 && display.writes[0].height == 2);
@@ -261,7 +319,7 @@ int main() {
          assert(maskLeft == 1112 && maskTop == 24 && glyphs.getPixel(14, 10) && backing.getPixel(12, 8));
       }
       reset();
-      auto rotatedImage = imageFixture(0);
+      StoredPictureFile rotatedImage(imageFixture(0));
       assert(writeImageErrorRegion13(spi, rotatedImage, 0, glyphs, backing, maskLeft, maskTop, rotated, true, showOverlay, false));
       const ImageWrite &write = display.writes[0];
       checkPixels(write, rotated, maskLeft, glyphs, backing, showOverlay, maskTop);
@@ -276,9 +334,10 @@ int main() {
    }
    streamingStrips = true;
    GFXcanvas1 empty(1, 1);
-   for (bool rotated : {false, true}) for (int offset : {0, 118}) {
-      auto candidate = imageFixture(offset);
+   for (bool rotated : {false, true}) for (int offset : {0, 118}) for (bool encoded : {false, true}) {
       reset();
+      auto physical = imageFixture(offset);
+      StoredPictureFile candidate(encoded ? encodeFixture(physical) : physical);
       assertionDelay = 25; // A high line 2 ms after DRF is not completion.
       std::vector<uint8_t> quarterVisits(1200 * 1600, 0);
       for (int step = BATTERY_CONDITIONING_STEP; step < BATTERY_IMAGE_STEPS; ++step) {
@@ -328,8 +387,9 @@ int main() {
       assert(std::all_of(quarterVisits.begin(), quarterVisits.end(), [](uint8_t count) { return count == 1; }));
       reset();
       assert(!writeBatteryImageStep13(spi, candidate, offset, rotated, 4) && commands.empty());
-      candidate.shortRead = true;
-      assert(!writeBatteryImageStep13(spi, candidate, offset, rotated, 0) && !refreshStarted);
+      physical.shortRead = true;
+      StoredPictureFile failedCandidate(physical);
+      assert(!writeBatteryImageStep13(spi, failedCandidate, offset, rotated, 0) && !refreshStarted);
    }
    for (bool stuckLow : {false, true}) {
       reset();

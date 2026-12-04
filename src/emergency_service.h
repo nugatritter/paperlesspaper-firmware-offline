@@ -1,6 +1,7 @@
 // Included by the managed firmware after the image storage and render functions.
 #include "emergency_auth.h"
 #include "picture_packet.h"
+#include "emergency_staging.h"
 #include PANEL_EMERGENCY_CONFIG
 #include <mutex>
 #include <atomic>
@@ -17,14 +18,24 @@ constexpr char statusId[] = "bb7454a3-28d9-4b2b-8cd5-bcf97fa33930";
 constexpr char packedId[] = "bb7454a4-28d9-4b2b-8cd5-bcf97fa33930";
 constexpr int generationAddress = 1570;
 static_assert(generationAddress + sizeof(uint64_t) <= EMERGENCY_ACTIVE_ADDRESS && EMERGENCY_ACTIVE_ADDRESS < EEPROM_SIZE);
-enum State : uint8_t { Idle, Challenge, Receiving, Queued, Committed, Rejected, Processing };
+// Status 7 is reserved for the visible QR challenge. Older clients treat other terminal errors as rejected.
+enum State : uint8_t { Idle, Challenge, Receiving, Queued, Committed, Rejected, Processing,
+                       StorageFailed = 8, DigestFailed, FormatFailed, AuthorizationExpired };
 static std::atomic<State> state{Idle};
 static std::mutex session;
 static NimBLECharacteristic *challengeChar, *transferChar, *packedChar, *statusChar;
 static uint16_t owner = BLE_HS_CONN_HANDLE_NONE;
 static uint8_t nonce[32];
 static EmergencyAuthorization authorization;
+static EmergencyStaging<IMG_WIDTH * IMG_HEIGHT / 2 + 118> staging;
 static bool running = false;
+static bool uploadFlashClock = false;
+static bool setUploadFlashClock(uint32_t hz) {
+   prepareSpiBusForFlash();
+   if (!waitFlashIdle()) return false;
+   uploadFlashClock = true;
+   return SerialFlash.begin(CS_FLASH_PIN, hz);
+}
 static uint32_t sessionStart = 0;
 
 static uint64_t generation() {
@@ -61,9 +72,8 @@ static bool timeValid() {
           generation() <= authorization.generation;
 }
 
-static void reject() {
-   if (saveFile) saveFile.close();
-   state = Rejected;
+static void reject(State reason = Rejected) {
+   state = reason;
 }
 
 static void startOperation(const uint8_t *data, size_t length) {
@@ -83,12 +93,17 @@ static void startOperation(const uint8_t *data, size_t length) {
       state = Queued;
       return;
    }
-   if (!secondaryImageSlotAvailable || authorization.length != IMG_WIDTH * IMG_HEIGHT / 2 + 118 ||
-       !openSlot(DOWNLOAD_SLOT_NAME, downloadSlotSize(), saveFile)) {
-      reject();
+   if (authorization.length != IMG_WIDTH * IMG_HEIGHT / 2 + 118) {
+      reject(FormatFailed);
       return;
    }
-   rawSlotBegin(downloadSlotSize());
+   SerialFlashFile slot;
+   if (!secondaryImageSlotAvailable || !setUploadFlashClock(2000000) || !openSlot(DOWNLOAD_SLOT_NAME, authorization.length, slot) ||
+       !staging.begin(slot, authorization.length)) {
+      reject(StorageFailed);
+      return;
+   }
+   slot.close();
    state = Receiving;
 }
 
@@ -125,7 +140,6 @@ class Connections final : public NimBLEServerCallbacks {
       lastDisconnectTime = millis();
       if (state == Committed) forceExitSetup = true;
       else if (state != Queued && state != Processing) {
-         if (state == Receiving && saveFile) saveFile.close();
          state = Idle;
          if (running) NimBLEDevice::startAdvertising();
       }
@@ -165,12 +179,13 @@ class Attributes final : public NimBLECharacteristicCallbacks {
          startOperation(data, length);
          memset(nonce, 0, sizeof(nonce));
       } else if (state == Receiving) {
-         if (!timeValid() || length < 5 || emergencyNumber(data, 4) != rawSlot.written ||
-             rawSlot.written >= authorization.length) {
+         if (!timeValid()) { reject(AuthorizationExpired); return; }
+         if (length < 5 || emergencyNumber(data, 4) != staging.written() ||
+             staging.written() >= authorization.length) {
             reject();
             return;
          }
-         const size_t remaining = authorization.length - rawSlot.written;
+         const size_t remaining = authorization.length - staging.written();
          const uint8_t *payload = data + 4;
          size_t count = length - 4;
          if (attribute == packedChar) {
@@ -178,31 +193,77 @@ class Attributes final : public NimBLECharacteristicCallbacks {
             count = unpackPictureBlock(payload, count, expanded, std::min(remaining, sizeof(expanded)));
             payload = expanded;
          }
-         if (!count || count > remaining || !rawSlotWrite(payload, count)) reject();
-         else if (rawSlot.written == authorization.length) state = Queued;
+         if (!count || count > remaining) reject();
+         else if (!staging.append(payload, count)) {
+            Serial.printf("[EMERGENCY] Staging write failed at byte %u.\n", unsigned(staging.written()));
+            reject(StorageFailed);
+         }
+         else if (staging.written() == authorization.length) state = Queued;
       }
    }
 };
 
-static bool commitPicture() {
+static bool convertAndVerifyPicture(const char *targetName, CandidatePageWriter &writer, bool retry,
+                                    const char *sourceDigest) {
+   RasterChecksum expected{writer, retry};
+   rasterChecksum = &expected;
+   const bool converted = convertBmp(staging, targetName);
+   rasterChecksum = nullptr;
+   if (!converted || !expected.length) return false;
+   if (!retry && writer.faultPages()) return false;
+
+   SerialFlashFile target;
+   if (!openImageSlot(targetName, target) || (retry && !writer.writeHeader(target, expected.length))) return false;
+   StoredPictureFile picture(target);
+   bool verified = picture && picture.isEncoded() == retry &&
+                   (retry ? expected.length == picture.size() : expected.length <= picture.size());
+   if (verified && expected.length == authorization.length) {
+      // A native BMP is copied verbatim. Check its durable bytes against the signed upload.
+      verified = verifyDownloadedDigest(picture, expected.length, sourceDigest);
+   } else if (verified) {
+      uint8_t scratch[512];
+      uint32_t actual = 0;
+      for (uint32_t offset = 0; verified && offset < expected.length;) {
+         const uint32_t part = std::min(uint32_t(sizeof(scratch)), expected.length - offset);
+         verified = picture.read(scratch, part) == part;
+         if (verified) actual = crc32_le(actual, scratch, part);
+         offset += part;
+      }
+      verified = verified && actual == expected.crc;
+   }
+   picture.close();
+   if (!verified) Serial.println("[EMERGENCY] Candidate image readback failed.");
+   return verified;
+}
+
+static State commitPicture() {
    char digest[45];
    size_t encoded = 0;
    if (mbedtls_base64_encode((uint8_t*)digest, sizeof(digest), &encoded, authorization.digest, 32) ||
-       encoded != 44 || !verifyDownloadedDigest(saveFile, authorization.length, digest)) return false;
-   saveFile.seek(0);
+       encoded != 44 || !verifyDownloadedDigest(staging, authorization.length, digest)) {
+      Serial.printf("[EMERGENCY] Could not verify SHA-256 of %u staged bytes.\n", unsigned(authorization.length));
+      return DigestFailed;
+   }
+   staging.seek(0);
    uint8_t header[54];
-   const bool completeHeader = saveFile.read(header, sizeof(header)) == sizeof(header);
+   const bool completeHeader = staging.read(header, sizeof(header)) == sizeof(header);
    const int32_t height = completeHeader ? int32_t(readLe32(header + 22)) : 0;
    bool valid = completeHeader && header[0] == 'B' && header[1] == 'M' &&
                 readLe32(header+10) == 118 && readLe32(header+18) == IMG_WIDTH &&
                 (height == IMG_HEIGHT || height == -IMG_HEIGHT) && readLe16(header+28) == 4 && readLe32(header+30) == 0;
-   saveFile.close();
    const uint8_t target = candidateImageSlot();
    lastDownloadedBytes = authorization.length;
-   if (!valid || !processImageFile(DOWNLOAD_SLOT_NAME, imageSlotName(target)) || !timeValid()) {
-      Serial.println("[EMERGENCY] Image format, storage or grant validity check failed.");
-      return false;
+   if (!valid) return FormatFailed;
+   CandidatePageWriter writer(authorization.length);
+   if (!convertAndVerifyPicture(imageSlotName(target), writer, false, digest)) {
+      if (!timeValid()) return AuthorizationExpired;
+      Serial.printf("[EMERGENCY] Candidate verification failed (%u mismatching pages); retrying with inverted pages and verified spares.\n",
+                    unsigned(writer.faultPages()));
+      if (!setUploadFlashClock(500000) || !convertAndVerifyPicture(imageSlotName(target), writer, true, digest))
+         return StorageFailed;
+      Serial.printf("[EMERGENCY] Encoded candidate verified; %u pages relocated.\n", unsigned(writer.sparePagesUsed()));
    }
+   if (!timeValid()) return AuthorizationExpired;
    const auto oldSlot = settings.activeSlot;
    const uint8_t oldOverride = EEPROM.read(EMERGENCY_ACTIVE_ADDRESS);
    const String oldTag = settings.lastModified, oldDigest = activeImageDigest;
@@ -220,7 +281,7 @@ static bool commitPicture() {
    EEPROM.write(PENDING_IMAGE_ADDRESS, PENDING_IMAGE_MARKER);
    EEPROM.write(QUARTER_PROGRESS_ADDRESS, segmented ? QUARTER_START : 0);
    EEPROM.write(QUARTER_ROTATION_ADDRESS, displaySettings.rotationPicture > 0);
-   if (saveSettingsToFlash(EEPROM_SETTINGS_ADR)) return true;
+   if (saveSettingsToFlash(EEPROM_SETTINGS_ADR)) return Committed;
    settings.activeSlot = oldSlot;
    EEPROM.write(EMERGENCY_ACTIVE_ADDRESS, oldOverride);
    settings.lastModified = oldTag;
@@ -229,7 +290,7 @@ static bool commitPicture() {
    EEPROM.write(QUARTER_PROGRESS_ADDRESS, oldProgress);
    EEPROM.write(QUARTER_ROTATION_ADDRESS, oldRotation);
    saveSettingsToFlash(EEPROM_SETTINGS_ADR);
-   return false;
+   return StorageFailed;
 }
 
 #include "emergency_release.h"
@@ -251,7 +312,7 @@ static void poll() {
       }
    }
    if (show) {
-      const bool ok = localPicture::mark(true) && localPicture::draw(true);
+      const bool ok = localPicture::show();
       std::lock_guard<std::mutex> guard(session);
       localPicture::ready = ok && state == Challenge && isBleClientConnected;
       if (!localPicture::ready) forceExitSetup = true;
@@ -270,11 +331,13 @@ static void poll() {
       }
       state = Processing;
    }
-   const bool ok = timeValid() && (authorization.operation == 1 ? commitPicture() : releasePicture());
+   State result = AuthorizationExpired;
+   if (timeValid())
+      result = authorization.operation == 1 ? commitPicture() : (releasePicture() ? Committed : Rejected);
    std::lock_guard<std::mutex> guard(session);
-   if (saveFile) saveFile.close();
-   state = ok ? Committed : Rejected;
-   Serial.printf("[EMERGENCY] Operation %u %s.\n", authorization.operation, ok ? "committed" : "rejected");
+   state = result;
+   Serial.printf("[EMERGENCY] Operation %u %s (status %u).\n", authorization.operation,
+                 result == Committed ? "committed" : "rejected", unsigned(result));
    bleLastActivity = millis();
    if (!isBleClientConnected) forceExitSetup = true;
 }
@@ -284,6 +347,11 @@ static bool enable(const String &device, bool enabled) {
    if (!enabled) {
       running = false;
       NimBLEDevice::deinit(true);
+      if (uploadFlashClock) {
+         prepareSpiBusForFlash();
+         serialFlashReady = waitFlashIdle() && SerialFlash.begin(CS_FLASH_PIN, FLASH_SPI_SPEED);
+         uploadFlashClock = false;
+      }
       return true;
    }
    static Connections connections;

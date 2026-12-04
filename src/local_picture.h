@@ -9,7 +9,10 @@ static bool requested, issued, ready, active;
 static uint32_t visibleSince;
 static uint8_t requestedCommand;
 
-static bool draw(bool show) {
+// The previous firmware stored the pending overlay as a boolean (NVS byte 0 or 1).
+enum class Overlay : uint8_t { None = 0, Legacy = 1, Normal = 2, Rotated = 3 };
+
+static bool draw(bool show, Overlay placement) {
    constexpr int scale = 4, version = 3, side = (29 + 8) * scale;
    GFXcanvas1 modules(side, side), background(side, side);
    if (!modules.getBuffer() || !background.getBuffer()) return false;
@@ -25,12 +28,15 @@ static bool draw(bool show) {
          for (int x = 0; x < code.size; ++x)
             if (qrcode_getModule(&code, x, y)) modules.fillRect((4+x)*scale, (4+y)*scale, scale, scale, 1);
    }
-   int left = 1200-side-8, top = 1600-side-8;
-   const bool rotated = displaySettings.rotationPicture > 0;
+   // 59 pixels at the EL133UF3 pitch of 0.169 mm give 9.97 mm to the outer white edge.
+   const int margin = placement == Overlay::Legacy ? 8 : 59;
+   // In landscape, physical top and right map to the high ends of stream X and Y.
+   int left = IMG_WIDTH - side - margin, top = IMG_HEIGHT - side - margin;
+   const bool rotated = placement == Overlay::Legacy ? displaySettings.rotationPicture > 0 : placement == Overlay::Rotated;
    orientImageErrorMasks13(modules, background, rotated, left, top);
    powerSupplyDisplay(true);
    prepareSpiBusForFlash();
-   auto image = SerialFlash.open(activeImageSlotName());
+   StoredPictureFile image(SerialFlash.open(activeImageSlotName()));
    uint32_t offset;
    const bool ok = storedRasterOffset(image, offset) && writeImageErrorRegion13(SPI, image, offset,
            modules, background, left, top, rotated, true, show);
@@ -39,17 +45,22 @@ static bool draw(bool show) {
    return ok;
 }
 
-static bool mark(bool visible) {
+static bool show() {
+   const Overlay placement = displaySettings.rotationPicture > 0 ? Overlay::Rotated : Overlay::Normal;
    Preferences record;
-   return record.begin("local-picture", false) && record.putBool("overlay", visible) == sizeof(bool);
+   if (!record.begin("local-picture", false) || record.getUChar("overlay", 0) != 0 ||
+       record.putUChar("overlay", static_cast<uint8_t>(placement)) != 1) return false;
+   record.end();
+   return draw(true, placement);
 }
 
 static void restore() {
    Preferences record;
-   if (record.begin("local-picture", true) && record.getBool("overlay", false)) {
-      record.end();
-      if (draw(false)) mark(false);
-   }
+   if (!record.begin("local-picture", true)) return;
+   const auto placement = static_cast<Overlay>(record.getUChar("overlay", 0));
+   record.end();
+   if (placement != Overlay::None && draw(false, placement) && record.begin("local-picture", false))
+      record.putUChar("overlay", 0);
 }
 
 static bool verify(const uint8_t *packet, size_t length, const uint8_t nonce[32], EmergencyAuthorization &result) {

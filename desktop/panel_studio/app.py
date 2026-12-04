@@ -167,7 +167,7 @@ class MainWindow(QMainWindow):
         self.wifi_button.setToolTip("Das Panel auffordern, eine WLAN-Verbindung aufzubauen.")
         self.run_button = button("Bild aktualisieren und schlafen", lambda: self.confirm_command("RUN"))
         self.run_button.setToolTip("Normalen Bildabruf und Anzeigezyklus starten; das Panel schläft danach wieder.")
-        self.force_refresh_button = button("Forced refresh image", lambda: self.confirm_command("FORCE REFRESH IMAGE"))
+        self.force_refresh_button = button("Bild zwangsweise aktualisieren", lambda: self.confirm_command("FORCE REFRESH IMAGE"))
         self.force_refresh_button.setToolTip("Baut das gespeicherte Bild ohne Serverabruf vollständig neu auf.")
         self.reboot_button = button("Neustart", lambda: self.confirm_command("REBOOT"))
         self.reboot_button.setToolTip("Das verbundene Panel neu starten.")

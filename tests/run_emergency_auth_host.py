@@ -112,7 +112,7 @@ with tempfile.TemporaryDirectory() as name:
 
 # Compile the exact BLE BMP admission check against both row orders used by the regular importer.
 service = (root/"src/emergency_service.h").read_text()
-predicate = service[service.index("   const bool completeHeader"):service.index("   saveFile.close();", service.index("   const bool completeHeader"))]
+predicate = service[service.index("   const bool completeHeader"):service.index("   const uint8_t target", service.index("   const bool completeHeader"))]
 main = (root/"src/main.cpp").read_text()
 endian = main[main.index("static uint16_t readLe16("):main.index("// Uncompressed BMP with")]
 bmp_test = """
@@ -125,7 +125,7 @@ struct {
   uint8_t bytes[54]{};
   size_t length=54;
   size_t read(uint8_t *out, size_t count) { memcpy(out,bytes,count); return length; }
-} saveFile;
+} staging;
 """ + endian + """
 bool admitted() {
    uint8_t header[54];
@@ -135,14 +135,14 @@ bool admitted() {
 int main(int argc, char **argv) {
    assert(argc == 2);
    auto file = fopen(argv[1], "rb");
-   assert(file && fread(saveFile.bytes, 1, 54, file) == 54);
+   assert(file && fread(staging.bytes, 1, 54, file) == 54);
    fclose(file);
    assert(admitted());
-   const uint32_t reverse = 0u - readLe32(saveFile.bytes+22);
-   for (int i=0; i<4; ++i) saveFile.bytes[22+i] = reverse >> (8*i);
+   const uint32_t reverse = 0u - readLe32(staging.bytes+22);
+   for (int i=0; i<4; ++i) staging.bytes[22+i] = reverse >> (8*i);
    assert(admitted());
-   saveFile.length = 53; assert(!admitted());
-   saveFile.length = 54; saveFile.bytes[28] = 24; assert(!admitted());
+   staging.length = 53; assert(!admitted());
+   staging.length = 54; staging.bytes[28] = 24; assert(!admitted());
    return 0;
 }
 """
@@ -162,3 +162,13 @@ with tempfile.TemporaryDirectory() as name:
     fixture.write_bytes(header)
     subprocess.run([exe, fixture], check=True)
     print("PASS emergency BMP admission for bottom-up and top-down frames")
+
+    staging_test = directory/"staging"
+    subprocess.run([os.environ.get("CXX", "c++"), "-std=c++17", "-Wall", "-Wextra", "-Werror",
+                    str(root/"tests/emergency_staging_host.cpp"), "-o", str(staging_test)], check=True)
+    subprocess.run([staging_test], check=True)
+
+    candidate_test = directory/"candidate"
+    subprocess.run([os.environ.get("CXX", "c++"), "-std=c++17", "-Wall", "-Wextra", "-Werror",
+                    str(root/"tests/candidate_write_host.cpp"), "-o", str(candidate_test)], check=True)
+    subprocess.run([candidate_test], check=True)

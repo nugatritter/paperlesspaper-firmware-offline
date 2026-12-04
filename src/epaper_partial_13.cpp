@@ -24,7 +24,7 @@ struct Region {
 // writeImage() expects the GxEPD2 palette, which differs from both the saved raster and panel SPI codes.
 constexpr uint8_t DRIVER_COLOR[7] = {0, 3, 2, 4, 1, 5, 1};
 
-bool readRegion(SerialFlashFile &image, uint32_t imageOffset, const Region &region,
+bool readRegion(StoredPictureFile &image, uint32_t imageOffset, const Region &region,
                 bool rotate180, uint8_t *pixels) {
    const int rowBytes = region.width / 2;
    const int sourceX = rotate180 ? PANEL_WIDTH - region.x - region.width : region.x;
@@ -182,7 +182,7 @@ bool padImageErrorBackground13(GFXcanvas1 &textMask, GFXcanvas1 &backgroundMask)
    return true;
 }
 
-bool writeImageErrorRegion13(SPIClass &spi, SerialFlashFile &image, uint32_t imageOffset,
+bool writeImageErrorRegion13(SPIClass &spi, StoredPictureFile &image, uint32_t imageOffset,
                             GFXcanvas1 &textMask, GFXcanvas1 &backgroundMask,
                             int maskLeft, int maskTop, bool rotate180, bool doRefresh, bool showOverlay, bool blankBacking) {
    int left = textMask.width();
@@ -261,7 +261,7 @@ bool writeImageErrorRegion13(SPIClass &spi, SerialFlashFile &image, uint32_t ima
    return true;
 }
 
-bool writeBatteryImageStep13(SPIClass &spi, SerialFlashFile &image, uint32_t offset, bool rotate180, int step) {
+bool writeBatteryImageStep13(SPIClass &spi, StoredPictureFile &image, uint32_t offset, bool rotate180, int step) {
    if (step < BATTERY_CONDITIONING_STEP || step >= BATTERY_IMAGE_STEPS) return false;
 
    constexpr int companionWidth = 16;

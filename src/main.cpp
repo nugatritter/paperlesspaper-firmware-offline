@@ -21,6 +21,7 @@
 #include <JPEGDEC.h>
 #include <SPI.h>
 #include <SerialFlash.h>
+#include "stored_picture.h"
 #include <Update.h>
 #include <WiFiClientSecure.h>
 #include <Wire.h>
@@ -561,8 +562,8 @@ bool waitFlashIdle(uint32_t timeoutMs = 10000) {
    return true;
 }
 
-static bool writeAndVerifyRangeRaw(uint32_t startAddr, const uint8_t *buf, uint32_t len) {
-   uint8_t verifyBuf[256];
+static bool writeAndVerifyRangeRaw(uint32_t startAddr, const uint8_t *buf, uint32_t len, uint32_t timeoutMs = 10000) {
+   alignas(4) uint8_t verifyBuf[256];
    uint32_t off = 0;
    while (off < len) {
       uint32_t pageAddr = startAddr + off;
@@ -570,11 +571,13 @@ static bool writeAndVerifyRangeRaw(uint32_t startAddr, const uint8_t *buf, uint3
       uint32_t chunk = (len - off < maxInPage) ? (len - off) : maxInPage;
       bool ok = false;
       for (int attempt = 0; attempt < 3; attempt++) {
-         if (!waitFlashIdle())
+         if (!waitFlashIdle(timeoutMs))
             return false;
          SerialFlash.write(pageAddr, buf + off, chunk);
-         if (!waitFlashIdle())
+         if (!waitFlashIdle(timeoutMs))
             return false;
+         // The driver clocks out the receive buffer during its full-duplex read.
+         memset(verifyBuf, 0xff, sizeof(verifyBuf));
          SerialFlash.read(pageAddr, verifyBuf, chunk);
          if (memcmp(buf + off, verifyBuf, chunk) == 0) {
             ok = true;
@@ -582,8 +585,15 @@ static bool writeAndVerifyRangeRaw(uint32_t startAddr, const uint8_t *buf, uint3
          }
          delay(1);
       }
-      if (!ok)
+      if (!ok) {
+         for (uint32_t i = 0; i < chunk; ++i) {
+            if (buf[off + i] == verifyBuf[i]) continue;
+            Serial.printf("[FLASH] Readback mismatch at 0x%08X: expected %02X, read %02X.\n",
+                          unsigned(pageAddr + i), unsigned(buf[off + i]), unsigned(verifyBuf[i]));
+            break;
+         }
          return false;
+      }
       off += chunk;
    }
    return true;
@@ -799,9 +809,11 @@ static bool rawSlotWrite(const uint8_t *data, uint32_t len) {
 }
 
 bool hasValidFlashImage(const char *name) {
-   SerialFlashFile f = SerialFlash.open(name);
+   prepareSpiBusForFlash();
+   StoredPictureFile f(SerialFlash.open(name));
    uint8_t magic[2] = {0xFF, 0xFF};
-   const bool valid = f && f.size() >= IMAGE_SLOT_SIZE &&
+   const uint32_t minimumSize = f.isEncoded() ? EPD_WIDTH * EPD_HEIGHT / 2 : IMAGE_SLOT_SIZE;
+   const bool valid = f && f.size() >= minimumSize &&
                       f.read(magic, 2) == 2 && !(magic[0] == 0xFF && magic[1] == 0xFF);
    if (f)
       f.close();
@@ -828,12 +840,25 @@ struct ImageConversion
 };
 ImageConversion conv;
 
+#include "candidate_write.h"
+
+struct RasterChecksum {
+   CandidatePageWriter &writer;
+   bool retry;
+   uint32_t length = 0;
+   uint32_t crc = 0;
+};
+// The converter and its output file are owned by the main loop.
+static RasterChecksum *rasterChecksum = nullptr;
+
 static bool writeRasterBytes(const uint8_t *data, uint32_t length) {
-   if (!rawOutFile || length == 0 || rawOutFile.write(data, length) != length) {
-      Serial.println("[FLASH] Raster write failed.");
-      return false;
-   }
-   return waitFlashReady();
+   if (!rawOutFile || length == 0 || length > rawOutFile.available()) return false;
+   if (!rasterChecksum)
+      return rawOutFile.write(data, length) == length && waitFlashReady();
+   if (!rasterChecksum->writer.write(rawOutFile, data, length, rasterChecksum->retry)) return false;
+   rasterChecksum->length += length;
+   rasterChecksum->crc = crc32_le(rasterChecksum->crc, data, length);
+   return true;
 }
 
 // Writes white display rows until rowsWritten reaches untilRow.
@@ -1111,7 +1136,8 @@ static bool convertJpeg(const char *rawFileName, const char *outFileName) {
 // --- BMP and raw display images ---
 
 // Copies a file that already is a display image (pre-dithered BMP of the display size, raw payload).
-static bool copyDisplayImage(SerialFlashFile &inFile, const char *outFileName) {
+template<typename ImageFile>
+static bool copyDisplayImage(ImageFile &inFile, const char *outFileName) {
    const uint32_t remainingBytes = (lastDownloadedBytes > 0 && lastDownloadedBytes <= inFile.size())
                                        ? lastDownloadedBytes
                                        : (inFile.size() == (uint32_t)IMG_WIDTH * IMG_HEIGHT / 2 ? inFile.size() : 0);
@@ -1146,7 +1172,8 @@ static uint32_t readLe32(const uint8_t *p) {
 }
 
 // Uncompressed BMP with 4, 24 or 32 bit per pixel, any size, stored top-down or bottom-up.
-static bool convertBmp(SerialFlashFile &inFile, const char *outFileName) {
+template<typename ImageFile>
+static bool convertBmp(ImageFile &inFile, const char *outFileName) {
    uint8_t header[54];
    inFile.seek(0);
    if (inFile.read(header, sizeof(header)) != sizeof(header))
@@ -1189,7 +1216,7 @@ static bool convertBmp(SerialFlashFile &inFile, const char *outFileName) {
           readLe32(masks) != 0xff0000 || readLe32(masks + 4) != 0xff00 || readLe32(masks + 8) != 0xff) return false;
    }
 
-   Serial.printf("[IMAGE] %u-bit BMP detected. Dithering...\n", bpp);
+   Serial.printf("[IMAGE] %u-bit BMP, %s rows.\n", bpp, topDown ? "top-down" : "bottom-up");
 
    // colour table of a 4-bit BMP (blue, green, red, reserved)
    uint8_t palette[16][3];
@@ -1226,7 +1253,10 @@ static bool convertBmp(SerialFlashFile &inFile, const char *outFileName) {
                }
                remaining -= count;
             }
-            if (nativePixels) return copyDisplayImage(inFile, outFileName);
+            if (nativePixels) {
+               Serial.println("[IMAGE] Copying native panel BMP.");
+               return copyDisplayImage(inFile, outFileName);
+            }
          }
       }
    }
@@ -2601,7 +2631,8 @@ bool BleInit(String deviceId, bool enable) {
    return true;
 #endif
 }
-static bool verifyDownloadedDigest(SerialFlashFile &file, uint32_t length, const char *expected) {
+template<typename ImageFile>
+static bool verifyDownloadedDigest(ImageFile &file, uint32_t length, const char *expected) {
    prepareSpiBusForFlash();
    if (!waitFlashReady() || !length || length > file.size()) return false;
    file.seek(0);
@@ -3817,18 +3848,40 @@ bool updateDisplayAsync(String functionName) {
    return true;
 }
 
+static bool storedRasterOffset(StoredPictureFile &file, uint32_t &offset) {
+   uint8_t header[54];
+   if (!file || file.read(header, sizeof(header)) != sizeof(header)) return false;
+   offset = 0;
+   if (header[0] == 'B' && header[1] == 'M') {
+      if (readLe32(header + 18) != IMG_WIDTH || int32_t(readLe32(header + 22)) != -IMG_HEIGHT ||
+          readLe16(header + 28) != 4 || readLe32(header + 30) != 0) return false;
+      offset = readLe32(header + 10);
+      if (offset < sizeof(header)) return false;
+   }
+   return offset <= file.size() && file.size() - offset >= IMG_WIDTH * IMG_HEIGHT / 2;
+}
+
 // Logs the CRC32 of the display payload stored in a flash slot, so the HIL
 // testbench can compare the on-device dithering result against a reference.
 void logImageSlotCrc(const char *name) {
    if (!DEBUG_FLAG)
       return;
    prepareSpiBusForFlash();
-   SerialFlashFile f = SerialFlash.open(name);
+   StoredPictureFile f(SerialFlash.open(name));
    const uint32_t payloadLen = (EPD_WIDTH * EPD_HEIGHT / 2);
    const uint32_t scratchSize = 4096;
    uint8_t *scratch = (uint8_t *)malloc(scratchSize);
    uint32_t crc = 0;
-   if (f && scratch != nullptr && verifyFlashSlotCrc(f, payloadLen, scratch, scratchSize, crc)) {
+   uint32_t offset;
+   bool valid = scratch && waitFlashIdle() && storedRasterOffset(f, offset);
+   if (valid) f.seek(offset);
+   for (uint32_t pos = 0; valid && pos < payloadLen;) {
+      const uint32_t count = std::min(payloadLen - pos, scratchSize);
+      valid = f.read(scratch, count) == count;
+      if (valid) crc = crc32_le(crc, scratch, count);
+      pos += count;
+   }
+   if (valid) {
       Serial.printf("[IMAGE] Slot CRC: 0x%08X (%s, %u bytes)\n", crc, name, payloadLen);
    }
    else {
@@ -3844,22 +3897,9 @@ static uint8_t displayContent() {
 }
 
 #ifdef EPD_TYPE_13INCH
-static bool storedRasterOffset(SerialFlashFile &file, uint32_t &offset) {
-   uint8_t header[54];
-   if (!file || file.read(header, sizeof(header)) != sizeof(header)) return false;
-   offset = 0;
-   if (header[0] == 'B' && header[1] == 'M') {
-      if (readLe32(header + 18) != IMG_WIDTH || int32_t(readLe32(header + 22)) != -IMG_HEIGHT ||
-          readLe16(header + 28) != 4 || readLe32(header + 30) != 0) return false;
-      offset = readLe32(header + 10);
-      if (offset < sizeof(header)) return false;
-   }
-   return offset <= file.size() && file.size() - offset >= IMG_WIDTH * IMG_HEIGHT / 2;
-}
-
 static bool renderStoredBatteryStep(int step) {
    prepareSpiBusForFlash();
-   auto candidate = SerialFlash.open(activeImageSlotName());
+   StoredPictureFile candidate(SerialFlash.open(activeImageSlotName()));
    uint32_t offset;
    const bool ok = storedRasterOffset(candidate, offset) &&
                    writeBatteryImageStep13(SPI, candidate, offset, EEPROM.read(QUARTER_ROTATION_ADDRESS) == 1, step);
@@ -4059,8 +4099,8 @@ static void runQuarterTrial() {
    if (usbCheckConnect() || readVDD(true) < BAT_OFF_VALUE) return;
    powerSupplyDisplay(true);
    prepareSpiBusForFlash();
-   auto previous = SerialFlash.open(activeImageSlotName());
-   auto candidate = SerialFlash.open(imageSlotName(candidateImageSlot()));
+   StoredPictureFile previous(SerialFlash.open(activeImageSlotName()));
+   StoredPictureFile candidate(SerialFlash.open(imageSlotName(candidateImageSlot())));
    uint32_t oldOffset, newOffset;
    if (!secondaryImageSlotAvailable || !storedRasterOffset(previous, oldOffset) || !storedRasterOffset(candidate, newOffset)) return;
    if (settings.autoRotation) accUpdateOrient();

@@ -3,12 +3,10 @@
 #include "render_journal.h"
 #include <Arduino.h>
 #include <SerialFlash.h>
+#include "stored_picture.h"
 #include <WiFi.h>
 #include <QRCode/src/qrcode.h>
 #include <memory>
-
-// Externs from main.cpp
-extern SerialFlashFile saveFile;
 
 DisplayInfo displayInfos = {
     .version = false,
@@ -341,8 +339,8 @@ int setImageFromFS_7inch(String fileName, bool errorOverlay) {
    if (!usbCheckConnect()) return RENDER_USB_REQUIRED;
    refreshDenied = false;
    epaperIsUpdating = true;
-   saveFile = SerialFlash.open(fileName.c_str());
-   if (!saveFile) {
+   StoredPictureFile image(SerialFlash.open(fileName.c_str()));
+   if (!image) {
       Serial.println("[BMP] File missing");
       epaperIsUpdating = false;
       return -1;
@@ -350,18 +348,20 @@ int setImageFromFS_7inch(String fileName, bool errorOverlay) {
 
    uint16_t width = EPD_WIDTH;
    uint16_t height = EPD_HEIGHT;
-   int offsetData = 0;
+   uint32_t offsetData = 0;
 
    // Check if the file is a standard BMP (starts with 'BM')
    uint8_t magic[2] = {0xFF, 0xFF};
-   if (saveFile.read(magic, 2) == 2 && !(magic[0] == 0xFF && magic[1] == 0xFF)) {
+   if (image.read(magic, 2) == 2 && !(magic[0] == 0xFF && magic[1] == 0xFF)) {
       if (magic[0] == 'B' && magic[1] == 'M') {
          // It's a standard BMP file. Read the pixel data offset at byte 0x0A
-         saveFile.seek(0x0A);
-         uint32_t bmpOffset = 0;
-         saveFile.read((uint8_t *)&bmpOffset, 4);
-         offsetData = bmpOffset;
-         Serial.printf("[BMP] Detected Windows BMP. Pixel Data starts at offset: %d\n", offsetData);
+         image.seek(0x0A);
+         if (image.read(&offsetData, sizeof(offsetData)) != sizeof(offsetData)) {
+            image.close();
+            epaperIsUpdating = false;
+            return -1;
+         }
+         Serial.printf("[BMP] Detected Windows BMP. Pixel Data starts at offset: %u\n", offsetData);
       }
       else {
          Serial.println("[BMP] Detected RAW payload (no BM magic). Reading from byte 0.");
@@ -369,17 +369,17 @@ int setImageFromFS_7inch(String fileName, bool errorOverlay) {
    }
    else {
       Serial.println("[BMP] Image slot is empty/erased");
-      saveFile.close();
+      image.close();
       epaperIsUpdating = false;
       return -1;
    }
 
    Serial.printf("[BMP] Loading Image H: %d W: %d\n", height, width);
 
-   if (width > EPD_WIDTH || height > EPD_HEIGHT || offsetData < 0 ||
-       saveFile.size() < (uint32_t)offsetData + (EPD_WIDTH * EPD_HEIGHT / 2)) {
+   if (width > EPD_WIDTH || height > EPD_HEIGHT || offsetData > image.size() ||
+       image.size() - offsetData < EPD_WIDTH * EPD_HEIGHT / 2) {
       Serial.printf("[BMP] Image invalid or smaller than required payload!\n");
-      saveFile.close();
+      image.close();
       epaperIsUpdating = false;
       return -1;
    }
@@ -393,7 +393,7 @@ int setImageFromFS_7inch(String fileName, bool errorOverlay) {
    int bufferSize = width / 2;
    uint8_t *lineBuffer = (uint8_t *)malloc(bufferSize);
    if (!lineBuffer) {
-      saveFile.close();
+      image.close();
       epaperIsUpdating = false;
       return -1;
    }
@@ -402,10 +402,15 @@ int setImageFromFS_7inch(String fileName, bool errorOverlay) {
    display.firstPage();
    do {
       display.fillScreen(GxEPD_WHITE);
-      saveFile.seek(offsetData);
+      image.seek(offsetData);
 
       for (int y = 0; y < height; y++) {
-         saveFile.read(lineBuffer, bufferSize);
+         if (image.read(lineBuffer, bufferSize) != (uint32_t)bufferSize) {
+            free(lineBuffer);
+            image.close();
+            epaperIsUpdating = false;
+            return -1;
+         }
          for (int x = 0; x < width; x++) {
             uint8_t colorData = lineBuffer[x / 2];
             uint8_t colorNibble = (x % 2 == 0) ? (colorData >> 4) : (colorData & 0x0F);
@@ -420,7 +425,7 @@ int setImageFromFS_7inch(String fileName, bool errorOverlay) {
    while (display.nextPage());
 
    free(lineBuffer);
-   saveFile.close();
+   image.close();
    Serial.println("[EPD] End Draw...");
    epaperIsUpdating = false;
    return refreshDenied ? RENDER_USB_REQUIRED : 0;
@@ -430,20 +435,20 @@ int setImageFromFS_13inch(String fileName, bool doRefresh, bool errorOverlay, bo
    if (!errorOverlay && !restoreErrorOverlay && !usbCheckConnect()) return RENDER_USB_REQUIRED;
    refreshDenied = false;
    epaperIsUpdating = true;
-   saveFile = SerialFlash.open(fileName.c_str());
+   StoredPictureFile image(SerialFlash.open(fileName.c_str()));
    int offsetData = 0;
-   if (saveFile) {
+   if (image) {
       uint8_t magic[2];
       uint32_t offset = 0;
-      bool valid = saveFile.read(magic, sizeof(magic)) == sizeof(magic) &&
+      bool valid = image.read(magic, sizeof(magic)) == sizeof(magic) &&
                    !(magic[0] == 0xff && magic[1] == 0xff);
       if (valid && magic[0] == 'B' && magic[1] == 'M') {
-         saveFile.seek(0x0a);
-         valid = saveFile.read(&offset, sizeof(offset)) == sizeof(offset);
+         image.seek(0x0a);
+         valid = image.read(&offset, sizeof(offset)) == sizeof(offset);
       }
       const uint32_t payload = EPD_WIDTH * EPD_HEIGHT / 2;
-      if (!valid || offset > saveFile.size() || saveFile.size() - offset < payload) {
-         saveFile.close();
+      if (!valid || offset > image.size() || image.size() - offset < payload) {
+         image.close();
          epaperIsUpdating = false;
          return -1;
       }
@@ -466,7 +471,7 @@ int setImageFromFS_13inch(String fileName, bool doRefresh, bool errorOverlay, bo
       if (!overlayCanvas || !overlayBackgroundCanvas || overlayCanvas->getBuffer() == nullptr ||
           overlayBackgroundCanvas->getBuffer() == nullptr) {
          Serial.println("[EPD] Could not allocate error overlay mask.");
-         saveFile.close();
+         image.close();
          epaperIsUpdating = false;
          return -1;
       }
@@ -485,7 +490,7 @@ int setImageFromFS_13inch(String fileName, bool doRefresh, bool errorOverlay, bo
       const int16_t textHeight = overlayFont.getFontAscent() - overlayFont.getFontDescent();
       if (textWidth <= 0 || textWidth > IMAGE_ERROR_MASK_HEIGHT - 20 || textHeight <= 0 || textHeight > IMAGE_ERROR_MASK_WIDTH - 12) {
          Serial.println("[EPD] Error text does not fit the overlay mask.");
-         saveFile.close();
+         image.close();
          epaperIsUpdating = false;
          return -1;
       }
@@ -512,17 +517,17 @@ int setImageFromFS_13inch(String fileName, bool doRefresh, bool errorOverlay, bo
 #ifdef EPD_TYPE_13INCH
       if (!padImageErrorBackground13(*overlayCanvas, *overlayBackgroundCanvas)) {
          Serial.println("[EPD] Error text padding exceeds the overlay mask.");
-         saveFile.close();
+         image.close();
          epaperIsUpdating = false;
          return -1;
       }
       int maskLeft = IMAGE_ERROR_STREAM_LEFT;
       int maskTop = IMAGE_ERROR_OVERLAY_TOP;
       orientImageErrorMasks13(*overlayCanvas, *overlayBackgroundCanvas, rotate180, maskLeft, maskTop);
-      const bool success = writeImageErrorRegion13(*epd_spi_bus, saveFile, offsetData,
+      const bool success = writeImageErrorRegion13(*epd_spi_bus, image, offsetData,
                                                   *overlayCanvas, *overlayBackgroundCanvas,
-                                                  maskLeft, maskTop, rotate180, doRefresh, !restoreErrorOverlay, !saveFile);
-      saveFile.close();
+                                                  maskLeft, maskTop, rotate180, doRefresh, !restoreErrorOverlay, !image);
+      image.close();
       epaperIsUpdating = false;
       return success ? 0 : -1;
 #endif
@@ -544,7 +549,7 @@ int setImageFromFS_13inch(String fileName, bool doRefresh, bool errorOverlay, bo
    }
    if (!chunkBuffer) {
       Serial.println("[BMP] Could not allocate image transfer buffer.");
-      saveFile.close();
+      image.close();
       epaperIsUpdating = false;
       return -1;
    }
@@ -570,13 +575,13 @@ int setImageFromFS_13inch(String fileName, bool doRefresh, bool errorOverlay, bo
             int srcHalf = rotate180 ? (1 - half) : half;
 
             int byteOffsetInImage = (lineInImage * 600) + (srcHalf * 300);
-            saveFile.seek(offsetData + byteOffsetInImage);
+            image.seek(offsetData + byteOffsetInImage);
 
             if (rotate180) {
                uint8_t tempLine[300];
-               if (saveFile.read(tempLine, bytesPerHalfLine) != (uint32_t)bytesPerHalfLine) {
+               if (image.read(tempLine, bytesPerHalfLine) != (uint32_t)bytesPerHalfLine) {
                   free(chunkBuffer);
-                  saveFile.close();
+                  image.close();
                   epaperIsUpdating = false;
                   return -1;
                }
@@ -587,9 +592,9 @@ int setImageFromFS_13inch(String fileName, bool doRefresh, bool errorOverlay, bo
                }
             }
             else {
-               if (saveFile.read(chunkBuffer + i * bytesPerHalfLine, bytesPerHalfLine) != (uint32_t)bytesPerHalfLine) {
+               if (image.read(chunkBuffer + i * bytesPerHalfLine, bytesPerHalfLine) != (uint32_t)bytesPerHalfLine) {
                   free(chunkBuffer);
-                  saveFile.close();
+                  image.close();
                   epaperIsUpdating = false;
                   return -1;
                }
@@ -676,7 +681,7 @@ int setImageFromFS_13inch(String fileName, bool doRefresh, bool errorOverlay, bo
       display.refresh();
    }
 
-   saveFile.close();
+   image.close();
    epaperIsUpdating = false;
    return refreshDenied ? RENDER_USB_REQUIRED : 0;
 }
