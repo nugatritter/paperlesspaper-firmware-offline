@@ -326,6 +326,11 @@ static bool observedUsbLoss = false;
 bool bleImageApplied = false;
 volatile bool forceExitSetup = false;
 volatile bool forceStoredImageRefresh = false;
+static bool buttonServerRefresh = false;
+#ifdef PANEL_TRUST_CONFIG
+RTC_DATA_ATTR static bool refreshAfterPowerDelay = false;
+
+#endif
 volatile bool isBleClientConnected = false;
 bool buttonWake = false; // true if wakeup via reset button
 volatile bool fwUpdateInProgress = false;
@@ -4870,6 +4875,33 @@ void test() {
    //  BleInit(CLIENT_ID, true);
 }
 
+#ifdef PANEL_TRUST_CONFIG
+// The large button resets the CPU. Arm a second reset only while the LED is lit.
+// Managed panels must never enter the legacy five-press factory reset path.
+static bool detectServerRefreshPress(bool powerOn) {
+   constexpr int address = 1463;
+   constexpr uint8_t armed = 0xD6;
+   if (!eepromReady) return false;
+   if (EEPROM.read(address) == armed) {
+      EEPROM.write(address, 0);
+      return EEPROM.commit() && powerOn;
+   }
+   if (!powerOn) return false;
+   EEPROM.write(address, armed);
+   if (!EEPROM.commit()) {
+      EEPROM.write(address, 0);
+      return false;
+   }
+   Serial.println("[IMAGE] Press reset again while the LED is lit to reload the server image.");
+   digitalWrite(LED_PIN, HIGH);
+   delay(3000);
+   digitalWrite(LED_PIN, LOW);
+   EEPROM.write(address, 0);
+   if (!EEPROM.commit()) Serial.println("[IMAGE] Could not clear reset detection window.");
+   return false;
+}
+#endif
+
 void setup() {
    chargeMode(false); // charger off until the stored setting is known
    powerSupplyDisplay(false);
@@ -4898,6 +4930,12 @@ void setup() {
    loadRenderJournal();
    const esp_reset_reason_t reason = esp_reset_reason();
    const unsigned powerDelay = renderPowerDelay(reason, esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_TIMER);
+#ifdef PANEL_TRUST_CONFIG
+   const bool timerWake = reason == ESP_RST_DEEPSLEEP && esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_TIMER;
+   buttonServerRefresh = detectServerRefreshPress(reason == ESP_RST_POWERON);
+   buttonServerRefresh |= timerWake && refreshAfterPowerDelay;
+   refreshAfterPowerDelay = powerDelay && buttonServerRefresh;
+#endif
    if (powerDelay) {
       Serial.printf("[POWER] Render %lu interrupted (%s, stage=%s). Retry level %u, sleeping %u seconds.\n",
                     (unsigned long)renderJournal.attempt, resetReasonName(esp_reset_reason_t(renderJournal.countedResetReason)),
@@ -4933,6 +4971,7 @@ void setup() {
       buttonWake = true;
 #ifndef PANEL_TRUST_CONFIG
       startupCounter(false);
+      buttonServerRefresh = StartCounter >= 2;
 #endif
    }
 
@@ -4974,7 +5013,7 @@ void setup() {
    if (!spiffsReady) {
       Serial.println("[MEM] SPIFFS initialisation failed!");
    }
-   if (StartCounter >= 2) {
+   if (buttonServerRefresh) {
       settings.forceDownload = true;
       settings.skipSetupMode = true;
    }
@@ -5109,6 +5148,14 @@ void loop() {
       forcedImageRefresh |= emergencyImageActive() && newImageNeedsRender();
 #endif
       forceStoredImageRefresh = false;
+      bool reloadServerImage = buttonServerRefresh && settings.imageMode == 1;
+#ifdef PANEL_EMERGENCY_CONFIG
+      reloadServerImage &= !emergencyImageActive();
+#endif
+      if (reloadServerImage) {
+         forcedImageRefresh = false;
+         Serial.println("[IMAGE] Reset button requested a fresh server image and complete redraw.");
+      }
 
       if (!forcedImageRefresh && settings.imageMode == 0 && !hasValidFlashImage(fileName.c_str()) && settings.downloadUrl.length() > 0) {
          Serial.printf("[IMAGE] BLE mode active but image slot %s is invalid. Fallback to URL mode.\n", fileName.c_str());
@@ -5116,7 +5163,7 @@ void loop() {
          saveSettingsToFlash(EEPROM_SETTINGS_ADR);
       }
 
-      if (!forcedImageRefresh && settings.settingsUrl.length() > 0 && ensureWifi()) {
+      if (!reloadServerImage && !forcedImageRefresh && settings.settingsUrl.length() > 0 && ensureWifi()) {
          fetchRemoteSettings(); // This might change imageMode or downloadUrl!
       }
       fileName = activeImageSlotName();
@@ -5182,9 +5229,9 @@ void loop() {
          }
       }
       else {
-         const bool preserveImage = hasPicture && settings.requireImageDigest &&
+         const bool preserveImage = reloadServerImage || (hasPicture && settings.requireImageDigest &&
             (dlSuccess == DL_DIGEST_ERROR || dlSuccess == DL_FORMAT_ERROR || dlSuccess == DL_INCOMPLETE ||
-             dlSuccess == DL_TOO_LARGE || dlSuccess == DL_FLASH_ERROR);
+             dlSuccess == DL_TOO_LARGE || dlSuccess == DL_FLASH_ERROR));
          const int overlayResult = preserveImage ? 0 : showImageError(fileName, hasPicture);
          setSuccess = overlayResult == 0 ? -1 : overlayResult;
       }

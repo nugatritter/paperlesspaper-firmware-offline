@@ -262,6 +262,8 @@ int main() {
       StoredPictureFile image(physical);
       if (failure == 3) hangRefresh = true;
       assert(!writeImageErrorRegion13(spi, image, 0, text, background, 1112, 24, false, true, true, false));
+      if (failure == 1) assert(Serial.messages.find("Short raster read: x=1124 y=32 offset=19762 expected=16 received=0") != std::string::npos);
+      if (failure == 2) assert(Serial.messages.find("Invalid raster color: x=1124 y=32 offset=19762 packed=0x44 color=4") != std::string::npos);
       if (failure != 3) assert(!panelTouched && commands.empty());
       else assert(elapsedMs >= 60000 && Serial.messages.find("complete.") == std::string::npos);
       cases++;

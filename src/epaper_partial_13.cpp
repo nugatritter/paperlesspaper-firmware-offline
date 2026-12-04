@@ -30,10 +30,28 @@ bool readRegion(StoredPictureFile &image, uint32_t imageOffset, const Region &re
    const int sourceX = rotate180 ? PANEL_WIDTH - region.x - region.width : region.x;
    for (int row = 0; row < region.height; row++) {
       const int sourceY = rotate180 ? PANEL_HEIGHT - 1 - region.y - row : region.y + row;
-      image.seek(imageOffset + sourceY * (PANEL_WIDTH / 2) + sourceX / 2);
+      const uint32_t offset = imageOffset + sourceY * (PANEL_WIDTH / 2) + sourceX / 2;
+      image.seek(offset);
       uint8_t *destination = pixels + row * rowBytes;
-      if (image.read(destination, rowBytes) != static_cast<uint32_t>(rowBytes))
+      const uint32_t received = image.read(destination, rowBytes);
+      if (received != static_cast<uint32_t>(rowBytes)) {
+         Serial.printf("[EPD] Short raster read: x=%d y=%d offset=%lu expected=%d received=%lu\n",
+                       sourceX + 2 * int(received), sourceY, (unsigned long)(offset + received),
+                       rowBytes, (unsigned long)received);
          return false;
+      }
+      for (int byte = 0; byte < rowBytes; byte++) {
+         const uint8_t high = destination[byte] >> 4;
+         const uint8_t low = destination[byte] & 0x0F;
+         if (high >= 7 || low >= 7 || high == 4 || low == 4) {
+            const bool invalidHigh = high >= 7 || high == 4;
+            Serial.printf("[EPD] Invalid raster color: x=%d y=%d offset=%lu packed=0x%02X color=%u\n",
+                          sourceX + 2 * byte + !invalidHigh, sourceY, (unsigned long)(offset + byte),
+                          unsigned(destination[byte]), unsigned(invalidHigh ? high : low));
+            return false;
+         }
+         destination[byte] = (DRIVER_COLOR[high] << 4) | DRIVER_COLOR[low];
+      }
       if (rotate180) {
          for (int byte = 0; byte < (rowBytes + 1) / 2; byte++) {
             const uint8_t first = destination[byte];
@@ -41,13 +59,6 @@ bool readRegion(StoredPictureFile &image, uint32_t imageOffset, const Region &re
             destination[byte] = (last << 4) | (last >> 4);
             destination[rowBytes - 1 - byte] = (first << 4) | (first >> 4);
          }
-      }
-      for (int byte = 0; byte < rowBytes; byte++) {
-         const uint8_t high = destination[byte] >> 4;
-         const uint8_t low = destination[byte] & 0x0F;
-         if (high >= 7 || low >= 7 || high == 4 || low == 4)
-            return false;
-         destination[byte] = (DRIVER_COLOR[high] << 4) | DRIVER_COLOR[low];
       }
    }
    return true;
